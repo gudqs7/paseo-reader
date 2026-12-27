@@ -165,6 +165,191 @@ async function swipe(page, dx, dy) {
   await finger.release();
 }
 
+// Reuse the touch source and never wait for a page or animation between
+// swipes. This exercises the overlapping gestures a fast reader produces.
+async function burst(page, directions) {
+  const bounds = await page.getByTestId("reading-surface").boundingBox();
+  const input = await page.context().newCDPSession(page);
+  const send = (type, dx) => input.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{
+      x: bounds.x + bounds.width / 2 + dx, y: bounds.y + bounds.height / 2,
+    }],
+  });
+  try {
+    for (const direction of directions) {
+      await send("touchStart", 0);
+      await send("touchMove", -65 * direction);
+      await send("touchMove", -143 * direction);
+      await send("touchEnd", 0);
+    }
+  } finally { await input.detach(); }
+}
+
+test("rapid swipes are counted once in both directions across short chapters", async t => {
+  const { page, state, open, click, book } = await setup(t, "连续快滑", 390, 844, 20, true, {
+    init: () => { window.retainNativeTranslation = true; window.motionProfiles = []; }, preferences: { mode: "page" },
+  });
+  await open();
+  await click("目录");
+  await click("跳转章节 第6章 示例");
+  await click("全屏");
+  await expect.poll(() => visibleText(page)).toBe("短章正文6");
+  const track = page.getByTestId("page-track");
+  const saved = async () => (await handlers.get("library.page")({ id: book.id, page: 0 })).book.position.page;
+  for (const [direction, expected] of [[1, 11], [-1, 6]]) {
+    await track.evaluate(el => {
+      const progress = document.querySelector('[data-testid="fullscreen-progress"]');
+      window.traceTurns = [];
+      function sample() {
+        const { x, width } = el.getBoundingClientRect();
+        window.traceTurns.push(parseFloat(progress.textContent) / 5 - x / width);
+        window.frameId = requestAnimationFrame(sample);
+      }
+      sample();
+    });
+    const start = Date.now();
+    await burst(page, Array(5).fill(direction));
+    const released = Date.now();
+    await page.waitForFunction(percent => document.querySelector('[data-testid="fullscreen-progress"]')?.textContent === percent,
+      ((expected - 1) * 5).toFixed(2) + "%", { timeout: 1300 });
+    const landed = Date.now();
+    const shown = await visibleText(page);
+    t.diagnostic(`5 gestures in ${released - start}ms, last release to display: ${landed - released}ms, displayed: ${shown}`);
+    assert.equal(shown, "短章正文" + expected);
+    await expect.poll(saved).toBe(expected - 1);
+    assert.equal((await track.boundingBox()).x, 0);
+    await expect(page.locator('[data-testid^="preview-"]')).toHaveCount(0);
+    const samples = await page.evaluate(() => { cancelAnimationFrame(window.frameId); return window.traceTurns; });
+    const steps = samples.slice(1).map((v, i) => direction * (v - samples[i]));
+    t.diagnostic(`peak jump: ${Math.round(Math.max(...steps) * 100)}% of a screen, frames: ${samples.length}`);
+    assert.ok(steps.every(step => step > -0.01), "rapid swipes should not show an earlier page again");
+  }
+  assert.equal(state.turns.at(-1).position.page, 5);
+  const durations = await page.evaluate(() => window.motionProfiles.map(profile => profile.duration));
+  t.diagnostic(`release durations: ${durations.join(", ")}`);
+  assert.ok(Math.min(...durations) < durations[0]);
+});
+
+test("rapid swipes within a chapter keep exact character positions under slow progress sync", async t => {
+  const text = Array.from({ length: 180 }, (_, i) => `L${String(i).padStart(3, "0")}段落`).join("\n");
+  const { page, open, click, state, book } = await setup(t, "连翻长章", 390, 844, 4, false, {
+    touch: true, preferences: { mode: "page" }, text,
+  });
+  const delayed = Promise.withResolvers();
+  t.after(() => delayed.resolve());
+  state.delay = name => name === "library.position" ? delayed.promise : undefined;
+  await open();
+  await click("全屏");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(20);
+  const capacity = (await visibleText(page)).match(/L\d{3}/g).length;
+  const firstLine = async () => (await visibleText(page)).slice(0, 4);
+  const expected = n => "L" + String(n * capacity).padStart(3, "0");
+  await burst(page, [1, 1, 1, 1, 1, 1]);
+  await expect.poll(firstLine, { timeout: 1500 }).toBe(expected(6));
+  await burst(page, [-1, -1, 1, -1, -1]);
+  await expect.poll(firstLine, { timeout: 1500 }).toBe(expected(3));
+  assert.equal(state.turns.length, 0);
+  delayed.resolve();
+  await expect.poll(async () => {
+    const result = await handlers.get("library.page")({ id: book.id, page: 0 });
+    return result.book.position.charOffset;
+  }).toBe(text.indexOf(expected(3)));
+  await page.waitForTimeout(350);
+  assert.equal(await firstLine(), expected(3));
+  await burst(page, [-1, -1, -1, -1, -1, 1]);
+  await expect.poll(firstLine).toBe(expected(1));
+});
+
+test("rapid swipes in scrolling mode keep the contact across block replacement", async t => {
+  const { page, state, open, click } = await setup(t, "滚动快滑", 390, 844, 16, false, {
+    touch: true, preferences: { mode: "scroll" },
+  });
+  await open();
+  await click("目录");
+  await click("跳转章节 第5章 示例");
+  await click("全屏");
+  await expect(page.getByTestId("fullscreen-progress")).toHaveText("25.00%");
+  await burst(page, [1, 1, 1, 1, 1]);
+  await expect(page.getByTestId("fullscreen-progress")).toHaveText("56.25%", { timeout: 1800 });
+  await expect(page.getByTestId("page-track").getByText("短章正文10", { exact: true })).toBeInViewport();
+  await burst(page, [-1, -1, -1, -1, -1]);
+  await expect(page.getByTestId("fullscreen-progress")).toHaveText("25.00%", { timeout: 1800 });
+  await expect(page.getByTestId("page-track").getByText("短章正文5", { exact: true })).toBeInViewport();
+  await expect.poll(() => state.turns.at(-1).position.page).toBe(4);
+});
+
+test("rapid swipes during chapter fetch are replayed in order when the text arrives", async t => {
+  const { page, open, click, state } = await setup(t, "连翻等待", 390, 844, 16, true, { preferences: { mode: "page" } });
+  const delayed = Promise.withResolvers();
+  t.after(() => delayed.resolve());
+  const requested = [];
+  state.delay = (name, input) => {
+    if (name !== "library.page") return;
+    requested.push(input.page);
+    if (input.page === 5) return delayed.promise;
+  };
+  await open();
+  await click("目录");
+  await click("跳转章节 第5章 示例");
+  await click("全屏");
+  await expect.poll(() => visibleText(page)).toBe("短章正文5");
+  await burst(page, [1, 1, 1, -1, 1]);
+  assert.equal(await visibleText(page), "短章正文5");
+  assert.equal(state.turns.at(-1).position.page, 4);
+  assert.ok(requested.includes(6), "prefetch must run before the pending chapter finishes");
+  delayed.resolve();
+  await expect.poll(() => visibleText(page)).toBe("短章正文8");
+  await expect.poll(() => state.turns.at(-1).position.page).toBe(7);
+  await page.waitForTimeout(300);
+  assert.equal(await visibleText(page), "短章正文8");
+});
+
+test("rapid swipes can interrupt rollback, reverse direction and ignore a cancelled drag", async t => {
+  const { page, open, click, state } = await setup(t, "回弹时连翻", 390, 844, 10, true, {
+    preferences: { mode: "page" },
+  });
+  await open();
+  await click("目录");
+  await click("跳转章节 第4章 示例");
+  await click("全屏");
+  await expect.poll(() => visibleText(page)).toBe("短章正文4");
+  const finger = await drag(page);
+  await finger.move(-30);
+  await expect(page.getByTestId("preview-next")).toBeInViewport();
+  await finger.release();
+  await burst(page, [1, 1, -1, 1]);
+  const cancel = await drag(page);
+  await cancel.move(-90);
+  await cancel.release(true);
+  await expect.poll(() => visibleText(page)).toBe("短章正文6");
+  await expect.poll(() => state.turns.at(-1).position.page).toBe(5);
+  await expect(page.locator('[data-testid^="preview-"]')).toHaveCount(0);
+  await page.waitForTimeout(300);
+  assert.equal(await visibleText(page), "短章正文6");
+  assert.equal((await page.getByTestId("page-track").boundingBox()).x, 0);
+});
+
+test("rapid swipes queued behind a slow download are discarded when leaving fullscreen", async t => {
+  const { page, open, click, state, button } = await setup(t, "离开取消快滑", 390, 844, 12, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  const delayed = Promise.withResolvers();
+  t.after(() => delayed.resolve());
+  state.delay = (name, input) => name === "library.page" && input.page === 4 ? delayed.promise : undefined;
+  await open();
+  await click("目录");
+  await click("跳转章节 第4章 示例");
+  await click("全屏");
+  await expect.poll(() => visibleText(page)).toBe("短章正文4");
+  await burst(page, [1, 1, 1]);
+  await doubleTap(page);
+  await expect(button("全屏")).toBeVisible();
+  delayed.resolve();
+  await page.waitForTimeout(400);
+  assert.equal(await visibleText(page), "短章正文4");
+  assert.deepEqual(state.turns.map(item => item.position.page), [3]);
+});
+
 test("a horizontal drag stays continuous when the finger passes through diagonal angles", async t => {
   const { page, open, click, state } = await setup(t, "斜向滑动", 390, 844, 6, true, {
     preferences: { mode: "page", theme: "dark" },

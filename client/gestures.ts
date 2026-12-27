@@ -1,14 +1,14 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import type { GestureResponderEvent } from "react-native";
 import type { Position } from "../shared/library";
-import type { usePageSlide } from "./slide";
+import type { Direction, usePageSlide } from "./slide";
 
 const DOUBLE_TAP_MS = 270;
 const SHOW_TAP_MS = 65;
 const TAP_SLOP = 12;
 const SWIPE_DISTANCE = 42;
 type Point = { pageX: number; pageY: number };
-type Contact = Point & { started: number; moved: boolean; second: boolean; axis?: "x" | "y" };
+type Contact = Point & { started: number; moved: boolean; second: boolean; axis?: "x" | "y"; heldX?: number };
 const close = (a: Point, b: Point, distance: number) =>
   Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY) <= distance;
 
@@ -22,12 +22,13 @@ function lockAxis(contact: Contact, dx: number, dy: number) {
   return contact.axis;
 }
 
-export function useReadingGestures({ fullscreen, scrolling, position, toggle, next, previous, previewTap, confirmTap, slide }: {
+export function useReadingGestures({ fullscreen, scrolling, position, toggle, next, previous, blocked, previewTap, confirmTap, slide }: {
   fullscreen: boolean; scrolling: boolean; position: Position & { tentative?: boolean };
-  toggle: () => void; next: () => void; previous: () => void;
+  toggle: () => void; next: () => boolean; previous: () => boolean; blocked: boolean;
   previewTap: () => void; confirmTap: () => void; slide: ReturnType<typeof usePageSlide>;
 }) {
   const touch = useRef<Contact | null>(null);
+  const swipes = useRef<Direction[]>([]);
   const pending = useRef<(Point & { time: number; timer: ReturnType<typeof setTimeout>;
     preview?: ReturnType<typeof setTimeout> }) | null>(null);
   const ignoreClickUntil = useRef(0);
@@ -43,8 +44,29 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
   useLayoutEffect(() => {
     if (position.tentative) return;
     cancelTap();
-    touch.current = null;
   }, [fullscreen, scrolling, position.page, position.offset, position.charOffset]);
+
+  // Keep directions, never callbacks tied to the previous screen's layout.
+  // Each successful turn must render before the next destination is known.
+  const busy = () => blocked || slide.settling.current;
+  useLayoutEffect(() => {
+    if (!fullscreen || busy()) return;
+    const resume = () => {
+      while (swipes.current.length) {
+        const turn = swipes.current.shift() === 1 ? next : previous;
+        if (turn()) return;
+      }
+      const contact = touch.current;
+      if (contact?.heldX !== undefined) {
+        slide.move(contact.heldX);
+        contact.heldX = undefined;
+      }
+    };
+    if (!swipes.current.length) return resume();
+    // Avoid recursively flushing a long network backlog in one layout pass.
+    const frame = requestAnimationFrame(resume);
+    return () => cancelAnimationFrame(frame);
+  });
 
   const isSecond = (point: Point) => !!pending.current &&
     Date.now() - pending.current.time <= DOUBLE_TAP_MS && close(pending.current, point, 36);
@@ -69,7 +91,8 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
     ignoreClickUntil.current = Date.now() + 500;
   };
   const onTouchStart = ({ nativeEvent: event }: GestureResponderEvent) => {
-    if (event.touches.length !== 1 || slide.settling.current) { cancelTouch(); return; }
+    if (event.touches.length !== 1) { cancelTouch(); return; }
+    if (fullscreen) slide.interrupt();
     const point = event.touches[0];
     const second = isSecond(point);
     if (pending.current && !second) confirmTap();
@@ -85,7 +108,10 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
     if (fullscreen) {
       const dx = point.pageX - start.pageX;
       const dy = point.pageY - start.pageY;
-      if (lockAxis(start, dx, dy) === "x") slide.move(dx);
+      if (lockAxis(start, dx, dy) === "x") {
+        if (busy() || swipes.current.length) start.heldX = dx;
+        else slide.move(dx);
+      }
     }
   };
   const onTouchEnd = ({ nativeEvent: event }: GestureResponderEvent) => {
@@ -106,6 +132,11 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
     const dy = end.pageY - start.pageY;
     // Let a vertical drag keep its ordinary meaning inside ScrollView.
     const axis = lockAxis(start, dx, dy);
+    if (busy() || swipes.current.length) {
+      const delta = axis === "x" ? dx : !scrolling && axis === "y" ? dy : 0;
+      if (Math.abs(delta) >= SWIPE_DISTANCE) swipes.current.push(delta < 0 ? 1 : -1);
+      return;
+    }
     if (axis === "x") {
       slide.move(dx);
       slide.finish(Math.abs(dx) >= SWIPE_DISTANCE ? dx < 0 ? next : previous : undefined);

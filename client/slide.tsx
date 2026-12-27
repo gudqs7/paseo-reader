@@ -23,6 +23,8 @@ type Drag = {
   sheet: Sheet;
   ready: boolean;
   committing: boolean;
+  turn?: () => void;
+  hurry?: () => void;
   sample: { time: number; dx: number; velocity: number };
   onReady?: () => void;
 };
@@ -50,6 +52,7 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
   const width = useRef(0);
   const held = useRef(0);
   const settling = useRef(false);
+  const lastTurn = useRef(-Infinity);
   const reset = () => {
     active.current = undefined;
     settling.current = false;
@@ -134,29 +137,56 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     if (held.current && !active.current) move(held.current);
   });
 
+  // Capture the next contact immediately, but ease the previous sheet
+  // through its remaining distance instead of jumping to the far edge.
+  const interrupt = () => {
+    const drag = active.current;
+    if (!settling.current || !drag || drag.committing) return;
+    if (!drag.turn) { reset(); return; }
+    drag.hurry?.();
+  };
+
   const finish = (turn?: () => void) => {
     if (settling.current) return;
+    const now = Date.now();
+    const interval = now - lastTurn.current;
+    if (turn) lastTurn.current = now;
     const drag = active.current;
     if (!drag) { held.current = 0; turn?.(); return; }
     if (!turn && (!drag.ready || Math.abs(held.current) < 1)) { reset(); return; }
     settling.current = true;
+    drag.turn = turn;
     const { sheet: layer } = drag;
     const end = turn ? -layer.direction * layer.width : 0;
     const travel = end - held.current;
     const remaining = Math.min(1, Math.abs(travel) / layer.width);
-    const duration = Math.round(turn ? 105 + 145 * remaining : 115 + 90 * remaining);
-    const run = () => {
+    const normal = turn ? 105 + 145 * remaining : 115 + 90 * remaining;
+    // Match a burst's cadence without speeding up deliberate single turns.
+    const duration = Math.round(turn && interval < 320
+      ? Math.min(normal, Math.max(100, interval * 0.75)) : normal);
+    let generation = 0;
+    const fastMs = 45;
+    const run = (fast = false) => {
+      // Starting another timing on this value stops the old one. Its
+      // completion may still arrive later, including on the native driver.
+      const token = ++generation;
+      const started = Date.now();
+      const ms = fast ? fastMs : duration;
+      drag.hurry = fast ? undefined : () => {
+        if (Date.now() - started + fastMs < duration) run(true);
+      };
       const velocity = drag.sample.velocity * Math.max(0, 1 - (Date.now() - drag.sample.time) / 80);
       Animated.timing(motion, {
-        toValue: layer.origin + end, duration,
-        easing: releaseCurve(travel, velocity, duration), useNativeDriver: Platform.OS !== "web",
+        toValue: layer.origin + end, duration: ms,
+        easing: releaseCurve(travel, velocity, ms), useNativeDriver: Platform.OS !== "web",
       }).start(({ finished }) => {
-        if (active.current !== drag) return;
+        if (generation !== token || active.current !== drag || drag.committing) return;
+        drag.hurry = undefined;
         if (!finished || !turn) { reset(); return; }
         // The native driver reports completion before copying its final
         // offset back to JS. Don't re-render that layer with the old offset.
         const commit = () => {
-          if (active.current !== drag) return;
+          if (active.current !== drag || drag.committing) return;
           drag.committing = true;
           turn();
         };
@@ -165,14 +195,17 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
       });
     };
     if (drag.ready) run();
-    else drag.onReady = run;
+    else {
+      drag.onReady = run;
+      drag.hurry = () => { drag.onReady = () => run(true); };
+    }
   };
   const resize = (value: number) => {
     if (width.current && value !== width.current) reset();
     width.current = value;
     if (held.current && !active.current) move(held.current);
   };
-  return { x, sheet, move, finish, resize, ready, settling };
+  return { x, sheet, move, finish, interrupt, resize, ready, settling };
 }
 
 export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, onReady }: {

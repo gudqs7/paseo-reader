@@ -13,6 +13,7 @@ export const Animated = {
     // the curve, not the actual refresh rate of a physical phone.
     if (window.motionProfiles) window.motionProfiles.push({
       native: config.useNativeDriver,
+      duration: config.duration,
       curves: [60, 90, 120].map(rate => {
         const steps = Math.round(config.duration * rate / 1000);
         return Array.from({ length: steps + 1 }, (_, index) => config.easing(index / steps));
