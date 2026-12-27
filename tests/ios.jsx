@@ -4,10 +4,23 @@ import { forwardRef, useLayoutEffect, useRef } from "react";
 import { Text as WebText } from "react-native-web";
 export * from "react-native-web";
 export const Platform = { OS: "ios" };
+const listeners = new Set();
 export const AppState = {
+  currentState: "active",
   addEventListener(name, callback) {
-    window.resumeReader = () => callback("active");
-    return { remove() { delete window.resumeReader; } };
+    listeners.add(callback);
+    window.changeAppState = state => {
+      AppState.currentState = state;
+      for (const listener of listeners) listener(state);
+    };
+    window.resumeReader = () => window.changeAppState("active");
+    return { remove() {
+      listeners.delete(callback);
+      if (!listeners.size) {
+        delete window.resumeReader;
+        delete window.changeAppState;
+      }
+    } };
   },
 };
 

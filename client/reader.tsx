@@ -9,6 +9,7 @@ import { Button, ErrorMessage, percent, type Colors } from "./ui";
 import { ChapterDirectory } from "./directory";
 import { bindPageTurns } from "./web";
 import { atCharacter, lineAt, MeasuredText, type Lines } from "./lines";
+import { useReadingScreen } from "./awake";
 
 const themes = {
   light: { surface0: "#fffefa", surface1: "#f6f4ed", surface2: "#e7edf5", border: "#dad9d2",
@@ -59,6 +60,7 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
     placeholderData: previous => previous,
   });
   const waiting = data.isPlaceholderData;
+  const screen = useReadingScreen(prefs.keepAwake && !!data.data && !panel && !entry?.conflict);
   const pendingStatus = useDelayedFlag(!!entry?.pending);
   const loadingStatus = useDelayedFlag(waiting);
   useEffect(() => {
@@ -81,6 +83,7 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
   };
   const go = (position: Position) => {
     if (waiting) return;
+    screen.touch();
     setPanel(null);
     setTarget({ ...position, save: true });
   };
@@ -106,7 +109,7 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
   const status = entry?.conflict ? "选择进度" : loadingStatus ? "正在加载…" : pendingStatus
     ? queue.volatile ? "待同步 · 仅本次会话" : "进度待同步"
     : cached ? "已缓存" : "在线阅读";
-  return <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
+  return <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }} onTouchStart={screen.touch}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderBottomWidth: 1, borderColor: c.border }}>
       <Button colors={c} onPress={onExit}>书架</Button>
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
@@ -137,6 +140,19 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
           ? "点击正文翻到下一页。阅读区内按 ← 或 ↑、滚轮向上翻上一页，按 → 或 ↓、滚轮向下翻下一页。翻页时保存进度。"
           : "点击正文任意位置翻到下一页，点「上一页」返回。翻页时保存进度。"
         : "上下滚动阅读，停止滚动后自动保存进度。"}</Text>
+      {screen.mobile && <View style={{ gap: 8 }}>
+        <Text style={{ color: c.foreground, fontWeight: "600" }}>阅读保亮</Text>
+        {screen.available && <View style={{ flexDirection: "row", gap: 8 }}>
+          <Button colors={c} primary={prefs.keepAwake} onPress={() => updatePrefs({ ...prefs, keepAwake: true })}>10 分钟</Button>
+          <Button colors={c} primary={!prefs.keepAwake} onPress={() => updatePrefs({ ...prefs, keepAwake: false })}>跟随系统</Button>
+        </View>}
+        <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
+          {!screen.available ? "当前客户端不支持阅读保亮，将跟随系统自动锁屏。"
+            : !prefs.keepAwake ? "按系统设置自动锁屏。"
+            : screen.failed ? "系统未允许保亮，返回正文后会重试。"
+            : "阅读时保持亮屏，连续 10 分钟无操作后恢复系统自动锁屏。"}
+        </Text>
+      </View>}
       <Text style={{ color: c.foreground, fontWeight: "600" }}>阅读主题</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         {([["system","跟随系统"],["light","亮色"],["dark","暗色"],["eye","护眼"]] as const).map(([theme, label]) =>
@@ -157,7 +173,7 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
       ? <ChapterDirectory chapters={data.data.chapters} page={page} colors={c}
         onSelect={next => { if (next === page && lastShown.current.offset === 0) setPanel(null); else go({ page: next, offset: 0 }); }} />
       : <Page book={book} colors={c} prefs={prefs} target={waiting ? displayed.current : target} title={data.data.title}
-          onScroll={position => { lastShown.current = position; }}
+          onScroll={position => { screen.touch(); lastShown.current = position; }}
           saveScroll={position => queue.turn(book, position)}
           text={book.format === "EPUB" && data.data.text.startsWith(data.data.title + "\n")
             ? data.data.text.slice(data.data.title.length).trimStart() || data.data.text : data.data.text}

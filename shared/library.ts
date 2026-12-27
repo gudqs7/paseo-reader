@@ -18,6 +18,7 @@ export const preferencesSchema = z.object({
   serif: z.boolean().default(true),
   theme: z.enum(["system", "light", "dark", "eye"]).default("system"),
   mode: z.enum(["scroll", "page"]).default("scroll"),
+  keepAwake: z.boolean().default(true),
 });
 export const bookSchema = z.object({
   id: bookId, title: z.string(), author: z.string(), format: z.enum(["TXT", "EPUB"]),

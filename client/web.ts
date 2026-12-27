@@ -1,4 +1,32 @@
 import { AppState, Platform } from "react-native";
+import type { ScreenDriver } from "./awake";
+
+// Undefined hides the setting on desktops. Null means a phone browser
+// without a usable Screen Wake Lock API (for example an insecure origin).
+export function mobileBrowserScreen(): ScreenDriver | null | undefined {
+  if (Platform.OS !== "web" || typeof window === "undefined" || typeof document === "undefined") return;
+  if (!window.matchMedia?.("(pointer: coarse)").matches) return;
+  try {
+    const wake = window.navigator.wakeLock;
+    if (typeof wake?.request !== "function") return null;
+    return {
+      async acquire() { return wake.request("screen"); },
+      observe(listener) {
+        const visibility = () => listener(document.visibilityState === "visible");
+        const hide = () => listener(false);
+        document.addEventListener("visibilitychange", visibility);
+        window.addEventListener("pagehide", hide);
+        window.addEventListener("pageshow", visibility);
+        visibility();
+        return () => {
+          document.removeEventListener("visibilitychange", visibility);
+          window.removeEventListener("pagehide", hide);
+          window.removeEventListener("pageshow", visibility);
+        };
+      },
+    };
+  } catch { return null; }
+}
 
 // React Native aliases window to the JS global. Its presence does not mean
 // DOM events, IndexedDB or localStorage are available.

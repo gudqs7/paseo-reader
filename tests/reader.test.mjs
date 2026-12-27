@@ -35,7 +35,7 @@ before(async () => {
         if (path.includes("node_modules")) return;
         const source = await readFile(path, "utf8");
         return { loader: "tsx", contents: `
-          const window = {}, globalThis = window, indexedDB = undefined, localStorage = undefined;
+          const window = { expo: self.testExpo }, globalThis = window, indexedDB = undefined, localStorage = undefined;
           ${source.replaceAll('from "react-native"', 'from "mock-native"')}
         ` };
       });
@@ -58,7 +58,8 @@ async function setup(t, title, width = 360, height = 660, length = 80, ios = fal
   await writeFile(path, chapters.join("\n") + "\n" + title);
   const { book } = await handlers.get("library.import")({ path });
   await handlers.get("library.preferences")(sample.preferences ?? {});
-  const page = await browser.newPage({ viewport: { width, height } });
+  const page = await browser.newPage({ viewport: { width, height }, hasTouch: ios || !!sample.touch });
+  if (sample.init) await page.addInitScript(sample.init);
   const errors = [];
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   page.on("pageerror", error => { errors.push(error.message); console.error(error); });
@@ -74,6 +75,7 @@ async function setup(t, title, width = 360, height = 660, length = 80, ios = fal
     contentType: "text/html", body: '<!doctype html><meta charset="utf-8"><style>body{margin:0}#app{display:flex;flex-direction:column;height:100vh}</style><div id="app"></div>',
   }));
   await page.goto("http://reader.test/");
+  if (sample.clock) await page.clock.install();
   const button = name => page.getByRole("button", { name, exact: true });
   const click = name => button(name).click({ timeout: 4000 });
   const open = () => click("阅读 " + title);
@@ -86,6 +88,126 @@ async function setup(t, title, width = 360, height = 660, length = 80, ios = fal
   await expect(button("阅读 " + title)).toBeVisible();
   return { page, state, book, button, click, open, start };
 }
+
+function mockNativeScreen() {
+  window.power = { acquired: [], released: [] };
+  window.testExpo = { modules: { ExpoKeepAwake: {
+    async activate(tag) {
+      window.power.acquired.push(tag);
+      if (window.denyWake) throw new Error("unavailable");
+      if (window.delayWake) await new Promise(resolve => { window.finishWake = resolve; });
+    },
+    async deactivate(tag) { window.power.released.push(tag); },
+  } } };
+}
+
+test("mobile reading extends the 10-minute idle limit on turns and touch, suspends in the background", async t => {
+  const { page, open, click, button, state } = await setup(t, "阅读保亮", 390, 844, 5, true, {
+    init: mockNativeScreen, clock: true, preferences: { mode: "page" },
+  });
+  const power = () => page.evaluate(() => window.power);
+  assert.equal((await power()).acquired.length, 0);
+  await open();
+  await expect(button("下一页")).toBeEnabled();
+  await expect.poll(async () => (await power()).acquired.length).toBe(1);
+  await page.clock.fastForward(590_000);
+  await click("下一页");
+  await page.clock.fastForward(590_000);
+  assert.equal((await power()).released.length, 0);
+  await page.getByText("阅读保亮", { exact: true }).tap();
+  await page.clock.fastForward(590_000);
+  assert.equal((await power()).released.length, 0);
+  await page.clock.fastForward(11_000);
+  const first = await power();
+  assert.equal(first.acquired.length, 1);
+  assert.deepEqual(first.released, first.acquired);
+  assert.equal(state.turns.length, 1);
+  await click("上一页");
+  await expect.poll(async () => (await power()).acquired.length).toBe(2);
+  await page.evaluate(() => window.changeAppState("background"));
+  assert.deepEqual((await power()).released, (await power()).acquired);
+  await page.evaluate(() => window.resumeReader());
+  assert.equal((await power()).acquired.length, 3);
+  await click("书架");
+  await expect(button("导入小说")).toBeVisible();
+  const events = await power();
+  assert.equal(new Set(events.acquired).size, 3);
+  assert.deepEqual(events.released, events.acquired);
+});
+
+test("mobile scrolling renews the wake lock and the system setting persists", async t => {
+  const { page, open, click, button, state } = await setup(t, "滚动保亮", 390, 844, 5, true, {
+    init: mockNativeScreen, clock: true,
+  });
+  await open();
+  await expect(button("继续下一页 →")).toBeAttached();
+  await page.clock.fastForward(580_000);
+  await page.mouse.move(180, 310);
+  await page.mouse.wheel(0, 340);
+  await expect.poll(() => state.turns.length).toBe(1);
+  await page.clock.fastForward(30_000);
+  assert.equal(await page.evaluate(() => window.power.released.length), 0);
+  await click("排版");
+  await expect(page.getByText("阅读保亮", { exact: true })).toBeVisible();
+  assert.equal(await page.evaluate(() => window.power.released.length), 1);
+  await page.getByText("阅读保亮", { exact: true }).locator("..").getByRole("button", { name: "跟随系统" }).click();
+  await click("返回阅读");
+  await click("书架");
+  await open();
+  await expect(button("继续下一页 →")).toBeAttached();
+  assert.equal(await page.evaluate(() => window.power.acquired.length), 1);
+  await click("排版");
+  await click("10 分钟");
+  await click("返回阅读");
+  await expect.poll(() => page.evaluate(() => window.power.acquired.length)).toBe(2);
+});
+
+test("a denied or delayed native lock cannot crash the reader or outlive its page", async t => {
+  const { page, open, click, button } = await setup(t, "系统保亮", 390, 844, 5, true, { init: mockNativeScreen });
+  await page.evaluate(() => { window.denyWake = true; });
+  await open();
+  await expect(button("继续下一页 →")).toBeAttached();
+  await click("排版");
+  await expect(page.getByText(/系统未允许保亮/)).toBeVisible();
+  await page.evaluate(() => { window.denyWake = false; window.delayWake = true; });
+  await click("返回阅读");
+  await expect.poll(() => page.evaluate(() => !!window.finishWake)).toBe(true);
+  await click("书架");
+  await expect(button("导入小说")).toBeVisible();
+  await page.evaluate(() => window.finishWake());
+  await expect.poll(() => page.evaluate(() => window.power.released)).toEqual([await page.evaluate(() => window.power.acquired.at(-1))]);
+});
+
+test("mobile browser releases on hide and does not request a desktop lock", async t => {
+  function browserWake() {
+    window.power = { acquired: [], released: [] };
+    Object.defineProperty(navigator, "wakeLock", { configurable: true, value: {
+      async request(type) {
+        window.power.acquired.push(type);
+        return { async release() { window.power.released.push(type); } };
+      },
+    } });
+  }
+  const phone = await setup(t, "手机浏览器", 390, 844, 5, false, { touch: true, init: browserWake });
+  await phone.open();
+  await expect.poll(() => phone.page.evaluate(() => window.power.acquired)).toEqual(["screen"]);
+  await phone.page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(() => phone.page.evaluate(() => window.power.released)).toEqual(["screen"]);
+  await phone.page.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(() => phone.page.evaluate(() => window.power.acquired.length)).toBe(2);
+  const desktop = await setup(t, "电脑浏览器", 840, 720, 5, false, { init: browserWake });
+  await desktop.open();
+  await expect(desktop.button("继续下一页 →")).toBeAttached();
+  await desktop.click("排版");
+  await expect(desktop.page.getByText("阅读保亮", { exact: true })).toHaveCount(0);
+  assert.deepEqual(await desktop.page.evaluate(() => window.power.acquired), []);
+});
 
 // Inspect actual visible text, independently of the positions sent over RPC.
 async function visibleText(page) {
@@ -497,6 +619,8 @@ test("iOS-like runtime without DOM events, browser storage or findLast", async t
   await expect(button("移除本机缓存")).toBeVisible();
   await open();
   await click("排版");
+  await expect(page.getByText(/当前客户端不支持阅读保亮/)).toBeVisible();
+  await expect(button("10 分钟")).toHaveCount(0);
   await click("翻页");
   await click("返回阅读");
   state.offline = true;
