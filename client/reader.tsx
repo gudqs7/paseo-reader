@@ -119,12 +119,12 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
     </View>
     {entry?.conflict ? <View style={{ padding: 16, gap: 12 }}>
       <Text style={{ color: c.foreground }}>另一台设备也更新了进度，请选择继续阅读的位置。</Text>
-      <Button colors={c} onPress={() => queue.resolve(book.id, true)}>保留本机 {percent(entry.book)}%</Button>
+      <Button colors={c} onPress={() => queue.resolve(book.id, true)}>保留本机 {percent(entry.book, 2)}%</Button>
       <Button colors={c} onPress={() => {
         lastShown.current = entry.conflict!.position;
         setTarget(lastShown.current);
         queue.resolve(book.id, false);
-      }}>使用主机 {percent(entry.conflict)}%</Button>
+      }}>使用主机 {percent(entry.conflict, 2)}%</Button>
     </View> : panel === "settings" ? <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, gap: 16 }}>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>阅读方式</Text>
       <View style={{ flexDirection: "row", gap: 8 }}>

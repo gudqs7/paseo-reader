@@ -481,9 +481,24 @@ test("scroll saves genuine movement, failed turns do not advance, older offline 
   await handlers.get("library.position")({ id: book.id, position: { page: 50, offset: 0 } });
   await click("下一页");
   await expect(page.getByText(/另一台设备/)).toBeVisible();
-  await page.getByRole("button", { name: /使用主机/ }).click();
+  await expect(page.getByRole("button", { name: /^保留本机 \d+\.\d{2}%$/ })).toBeVisible();
+  await click("使用主机 62.50%");
   await expect(page.getByText("短章正文51")).toBeVisible();
   assert.equal(state.turns.length, 2);
+});
+
+test("progress conflict distinguishes two positions that both round to 76%", async t => {
+  const { page, book, button, click, open } = await setup(t, "进度精度");
+  await open();
+  await click("目录");
+  await handlers.get("library.position")({ id: book.id, position: { page: 61, offset: 0.088 } });
+  await click("跳转章节 第62章 示例");
+  await expect(button("保留本机 76.25%")).toBeVisible();
+  await expect(button("使用主机 76.36%")).toBeVisible();
+  await click("保留本机 76.25%");
+  await expect(page.getByText("短章正文62", { exact: true })).toBeVisible();
+  await click("书架");
+  await expect(button("阅读 进度精度")).toContainText("读至 76%");
 });
 
 test("long directory restores after filtering; pages cover every line and reverse across chapters", async t => {

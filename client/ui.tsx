@@ -4,7 +4,8 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import type { Book } from "../shared/library";
 export type Colors = PluginTheme["colors"];
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Request failed:\s*/, "").replace(/\s+requestType=.*$/, "");
-export const percent = (book: Book) => Math.min(100, Math.round((book.position.page + book.position.offset) / Math.max(book.pageCount, 1) * 100));
+export const percent = (book: Book, digits = 0) =>
+  Math.min(100, (book.position.page + book.position.offset) / Math.max(book.pageCount, 1) * 100).toFixed(digits);
 
 export function Button({ children, onPress, colors: c, primary = false, disabled = false, label }: { children: ReactNode; onPress: () => void; colors: Colors; primary?: boolean; disabled?: boolean; label?: string }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
