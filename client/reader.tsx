@@ -7,6 +7,7 @@ import { cachedPage } from "./cache";
 import { rememberPreferences, type ProgressQueue } from "./progress";
 import { Button, ErrorMessage, percent, type Colors } from "./ui";
 import { ChapterDirectory } from "./directory";
+import { bindPageTurns } from "./web";
 
 const themes = {
   light: { surface0: "#fffefa", surface1: "#f6f4ed", surface2: "#e7edf5", border: "#dad9d2",
@@ -131,7 +132,9 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
         <Button colors={c} primary={prefs.mode === "page"} onPress={() => updatePrefs({ ...prefs, mode: "page" })}>翻页</Button>
       </View>
       <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{prefs.mode === "page"
-        ? "点击正文任意位置翻到下一页，点「上一页」返回。翻页时保存进度。"
+        ? Platform.OS === "web"
+          ? "点击正文翻到下一页。阅读区内按 ← 或 ↑、滚轮向上翻上一页，按 → 或 ↓、滚轮向下翻下一页。翻页时保存进度。"
+          : "点击正文任意位置翻到下一页，点「上一页」返回。翻页时保存进度。"
         : "上下滚动阅读，停止滚动后自动保存进度。"}</Text>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>阅读主题</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -210,8 +213,20 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
     if (!scrolling && screen > 0) go(page, (start - capacity) / lines);
     else go(page - 1, scrolling ? 0 : 1);
   };
+  const pane = useRef<View>(null);
+  const turns = useRef({ previous, next });
+  useLayoutEffect(() => { turns.current = { previous, next }; });
+  // Keep the same wheel gesture across re-renders, including sync updates
+  // and chapter boundaries, while always using the latest navigation limits.
+  useLayoutEffect(() => {
+    if (scrolling) return;
+    return bindPageTurns(pane.current, direction => {
+      if (direction === 1) turns.current.next();
+      else turns.current.previous();
+    });
+  }, [scrolling]);
   const progress = last ? 100 : Math.floor(100 * (page + start / Math.max(lines, 1)) / book.pageCount);
-  return <View style={{ flex: 1, minHeight: 0 }}>
+  return <View ref={pane} tabIndex={!scrolling && Platform.OS === "web" ? -1 : undefined} style={{ flex: 1, minHeight: 0 }}>
     {scrolling ? <ScrollBody key={`${page}:${target.offset}`} target={target} onMove={onScroll} save={saveScroll}>
       <View style={{ paddingHorizontal: 16, paddingVertical: 12, maxWidth: 852, width: "100%", alignSelf: "center", gap: 12 }}>
         <Text style={{ color: c.foreground, fontSize: prefs.fontSize + 3, fontWeight: "600", fontFamily }}>{title}</Text>

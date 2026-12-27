@@ -24,6 +24,68 @@ export function browserStorage() {
   try { return globalThis.localStorage; } catch { return undefined; }
 }
 
+// Listen on the reading pane itself. Chat inputs, other panels and the
+// directory must keep their own keyboard and wheel behaviour.
+export function bindPageTurns(view: unknown, turn: (direction: -1 | 1) => void) {
+  if (Platform.OS !== "web") return;
+  const pane = view as HTMLElement | null;
+  if (!pane?.addEventListener || !pane.ownerDocument) return;
+  const doc = pane.ownerDocument;
+  const modified = (event: KeyboardEvent | WheelEvent) =>
+    event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
+
+  const keydown = (event: KeyboardEvent) => {
+    if (modified(event) || event.isComposing) return;
+    const forward = event.key === "ArrowDown" || event.key === "ArrowRight";
+    if (!forward && event.key !== "ArrowUp" && event.key !== "ArrowLeft") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) turn(forward ? 1 : -1);
+  };
+
+  // At the book boundaries a focused footer button becomes disabled and
+  // Chromium drops focus to the document. Keep reverse arrows usable there.
+  const focusout = (event: FocusEvent) => {
+    if (!event.relatedTarget && (event.target as HTMLElement).matches(":disabled")) {
+      pane.focus({ preventScroll: true });
+    }
+  };
+
+  // One trackpad gesture can emit dozens of wheel events, including a long
+  // inertial tail. Accumulate small movements and rearm after a quiet gap.
+  let lastTime = -Infinity;
+  let distance = 0;
+  let turned = false;
+  const wheel = (event: WheelEvent) => {
+    if (modified(event) || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.timeStamp - lastTime > 160 || distance * event.deltaY < 0) {
+      distance = 0;
+      turned = false;
+    }
+    lastTime = event.timeStamp;
+    if (turned) return;
+    distance += event.deltaY;
+    if (event.deltaMode === 0 && Math.abs(distance) < 20) return;
+    turned = true;
+    turn(distance > 0 ? 1 : -1);
+  };
+  pane.addEventListener("keydown", keydown);
+  pane.addEventListener("focusout", focusout);
+  pane.addEventListener("wheel", wheel, { passive: false });
+  // The shelf or settings button may just have been unmounted. Do not
+  // take focus from a composer the user entered while the book was loading.
+  if (doc.activeElement === doc.body || pane.parentElement?.contains(doc.activeElement)) {
+    pane.focus({ preventScroll: true });
+  }
+  return () => {
+    pane.removeEventListener("keydown", keydown);
+    pane.removeEventListener("focusout", focusout);
+    pane.removeEventListener("wheel", wheel);
+  };
+}
+
 // Browser APIs stay in this adapter; native clients never access the document.
 interface BrowserFile {
   name: string;
