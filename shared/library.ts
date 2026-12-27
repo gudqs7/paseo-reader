@@ -11,11 +11,14 @@ export const preferencesSchema = z.object({
   fontSize: z.number().int().min(16).max(32).default(22),
   lineHeight: z.number().min(1.4).max(2.4).default(1.9),
   serif: z.boolean().default(true),
+  theme: z.enum(["system", "light", "dark", "eye"]).default("system"),
+  mode: z.enum(["scroll", "page"]).default("scroll"),
 });
 export const bookSchema = z.object({
   id: bookId, title: z.string(), author: z.string(), format: z.enum(["TXT", "EPUB"]),
   filename: z.string(), encoding: z.string(), pageCount: z.number().int(), chapterCount: z.number().int(),
   addedAt: z.number(), lastReadAt: z.number(), position: positionSchema,
+  syncId: z.string().optional(),
 });
 export type Book = z.infer<typeof bookSchema>;
 export type Preferences = z.infer<typeof preferencesSchema>;
@@ -41,5 +44,19 @@ export const cancelUpload = defineRpc({ name: "library.upload.cancel", input: z.
   output: z.object({ ok: z.boolean() }) });
 export const readPage = defineRpc({ name: "library.page", input: z.object({ id: bookId, page: z.number().int().min(0) }),
   output: z.object({ book: bookSchema, title: z.string(), text: z.string(), page: z.number().int(), chapters: z.array(z.object({ title: z.string(), page: z.number().int() })) }) });
-export const savePosition = defineRpc({ name: "library.position", input: z.object({ id: bookId, position: positionSchema }), output: z.object({ ok: z.boolean() }) });
+export const CHUNK_PAGES = 32;
+export const downloadTxt = defineRpc({
+  name: "library.txt",
+  input: z.object({ id: bookId, start: z.number().int().nonnegative() }),
+  output: z.object({
+    pages: z.array(z.object({ title: z.string(), text: z.string() })).min(1).max(CHUNK_PAGES),
+    chapters: z.array(z.object({ title: z.string(), page: z.number().int() })).optional(),
+  }),
+});
+export type TxtChunk = z.infer<typeof downloadTxt.output>;
+export const progressSchema = z.object({
+  id: bookId, position: positionSchema, base: z.number().optional(), syncId: z.string().max(80).optional(),
+});
+export type Progress = z.infer<typeof progressSchema>;
+export const savePosition = defineRpc({ name: "library.position", input: progressSchema, output: z.object({ ok: z.boolean(), book: bookSchema }) });
 export const savePreferences = defineRpc({ name: "library.preferences", input: preferencesSchema, output: preferencesSchema });

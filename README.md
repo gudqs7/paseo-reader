@@ -12,18 +12,19 @@
 - 桌面端和浏览器选择 TXT / EPUB 上传，显示上传进度并支持取消；也可从 daemon 主机导入。
 - TXT 中文章节识别，自动识别 UTF-8、GB18030 和带 BOM 的 UTF-16，也可手动指定编码。
 - EPUB 按阅读顺序提取文字和章节目录。
-- 翻页、章节搜索与跳转，自动保存页码和页内位置。
-- 调整字号、宋体 / 系统字体和行距，跟随 Paseo 深浅主题。
+- 打开目录时定位当前章节，支持搜索、跳转和清空搜索后重新定位。
+- 「排版」中切换滚动 / 翻页，调整字号、字体、行距和跟随系统 / 亮色 / 暗色 / 护眼主题。
+- 按书离线缓存 TXT，恢复连接后自动同步进度。
 
 ## 安装
 
 需要 Paseo 0.11.1 或更新版本，并在 Paseo 设置中启用插件。运行 Paseo daemon 的主机需要可用的 npm；安装时会按 `package-lock.json` 下载运行依赖，禁用依赖的生命周期脚本。
 
 ```sh
-paseo plugin add git:Rearpoem/paseo-reader
+paseo plugin add git:gudqs7/paseo-reader
 ```
 
-当前通过 GitHub 直接安装，尚未上架 Paseo 插件市场。插件 ID 为 `novel-reader`。
+这是 [Rearpoem/paseo-reader](https://github.com/Rearpoem/paseo-reader) 的分支，沿用插件 ID `novel-reader` 和原书架。已有同名插件时请先备份数据，再切换安装来源。
 
 ## 使用
 
@@ -33,6 +34,13 @@ paseo plugin add git:Rearpoem/paseo-reader
 4. 点击书名阅读。「目录」跳转章节，「排版」调整阅读样式。
 
 macOS 可按 `⌘E` 收起或展开侧栏。重新打开后，点击「继续阅读」恢复阅读位置。
+
+### 阅读与离线缓存
+
+- 默认保留滚动模式，停止滚动后保存位置。在「排版」里选「翻页」后，点击正文区域任意位置向后翻一屏，点「上一页」回退。切换排版、打开书籍或退出不会单独写入翻页进度。成功翻屏或跳到新的章节才记录位置。
+- 联网时在书架点击「离线缓存 TXT」，等到书名下出现「已缓存」。已加载的插件在主机断开后可以继续打开缓存书、搜索目录和阅读。整本缓存完成前请保持面板开启。「移除本机缓存」只删除这台设备上的正文和目录副本。
+- 桌面和浏览器使用 IndexedDB 保存缓存，localStorage 保存阅读记录、待同步进度和排版副本，按主机分隔。共享设备请留意本机数据。清理站点数据可能丢失缓存和未同步的进度。无 IndexedDB 的原生环境仅支持会话内缓存。Paseo 自身仍需能加载插件，完全离线冷启动不保证可用。
+- 未同步的翻页只保留每本书的最新位置。插件运行期间每 10 秒重试，窗口重新聚焦或网络恢复也会重试。应用重启后重新打开一次小说面板即可继续同步。如果其他设备也更新了位置，打开书籍选择保留本机或使用主机进度。排版设置不进离线同步队列。
 
 ## 数据与限制
 
@@ -44,22 +52,27 @@ macOS 可按 `⌘E` 收起或展开侧栏。重新打开后，点击「继续阅
 
 - 单本文件最大 50 MB，正文最多 3000 万字符。
 - EPUB 以纯文字阅读为主，不保留图片、复杂版式或脚注跳转，不支持 DRM。
-- 页码按固定文字片段划分，不对应纸书页码。
-- 当前实际界面验收平台为 macOS Paseo 0.11.1；其他系统和移动端尚未实机验收。
+- 滚动模式的页码对应固定文字片段。翻页模式按实际行高和可用高度分屏，跨设备或更改字号后位置可能落在相邻行。
 
 ## 本地开发
 
 ```sh
-git clone https://github.com/Rearpoem/paseo-reader.git
+git clone https://github.com/gudqs7/paseo-reader.git
 cd paseo-reader
 npm ci --ignore-scripts
 npm run typecheck
+npx playwright install chromium
+npm test
 paseo plugin add "$PWD"
 ```
 
 修改后使用 `paseo plugin reload novel-reader` 重载，使用 `paseo plugin logs novel-reader` 查看日志，无须重启 daemon。安装准备步骤只保留运行依赖；需要再次类型检查时，运行 `npm ci --ignore-scripts` 恢复开发依赖。
 
 ## 已验证范围
+
+本分支使用 React Native Web、无头 Chromium 和临时书架运行集成测试。测试通过模拟 RPC 传输调用实际服务端处理函数，覆盖目录定位、主题切换、两种阅读方式、翻页边界、离线缓存、重连补传与冲突处理。已有 Chromium 时可以设置 `CHROMIUM_PATH` 指向可执行文件。尚未覆盖原生移动端及真实远程中继断网。
+
+### 上游历史验证记录
 
 在 macOS Paseo 0.11.1 的实际界面中验证过：
 
@@ -69,7 +82,7 @@ paseo plugin add "$PWD"
 - 空白 TXT、损坏 EPUB 的错误提示和恢复。
 - 紧凑布局与深浅主题。
 
-未新增、修改或运行单元测试。未覆盖 UTF-16 样本、全部 EPUB 变体、超大长篇或移动端实机。
+未覆盖 UTF-16 样本、全部 EPUB 变体、超大长篇或移动端实机。
 
 本次上传后端已在独立 Paseo 0.11.1 daemon 上通过真实 WebSocket / RPC 操作验证：UTF-8、GB18030、EPUB 上传与读取、超过单块大小的文件传输、重复导入保留进度、部分上传取消与重新上传、空文件和损坏文件拒绝、50 MB 元数据上限、未完整传输拒绝、错误分块拒绝、并发上传上限，以及原路径导入。
 
