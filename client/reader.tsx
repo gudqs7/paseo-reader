@@ -7,8 +7,9 @@ import { cachedPage } from "./cache";
 import { rememberPreferences, type ProgressQueue } from "./progress";
 import { Button, ErrorMessage, percent, type Colors } from "./ui";
 import { ChapterDirectory } from "./directory";
-import { bindPageTurns, enterBrowserFullscreen } from "./web";
-import { FullscreenBar, FullscreenReader, type FullscreenActions } from "./fullscreen";
+import { bindPageTurns, bindReadingSurface, enterBrowserFullscreen } from "./web";
+import { FullscreenProgress, FullscreenReader } from "./fullscreen";
+import { useReadingGestures } from "./gestures";
 import { atCharacter, lineAt, MeasuredText, type Lines } from "./lines";
 import { useReadingScreen } from "./awake";
 
@@ -19,6 +20,10 @@ const themes = {
     foreground: "#dedfe2", foregroundMuted: "#abb3c1", accent: "#a5c8ff", accentForeground: "#122344", statusDanger: "#ff9b99" },
   eye: { surface0: "#dcebd7", surface1: "#d1e4cc", surface2: "#bcd8b7", border: "#adc6a6",
     foreground: "#263b2d", foregroundMuted: "#46604b", accent: "#285e40", accentForeground: "#f2f9f1", statusDanger: "#972527" },
+  sand: { surface0: "#f3e7cb", surface1: "#ebdbb9", surface2: "#e3cda2", border: "#c9b68f",
+    foreground: "#423524", foregroundMuted: "#6c5639", accent: "#79502a", accentForeground: "#fff8e9", statusDanger: "#952727" },
+  mist: { surface0: "#dce9ec", surface1: "#cfdee3", surface2: "#bad2da", border: "#a3bec7",
+    foreground: "#263942", foregroundMuted: "#415e6b", accent: "#27596a", accentForeground: "#f2fbff", statusDanger: "#992f34" },
 };
 
 type Target = Position & { save?: boolean };
@@ -107,6 +112,15 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
     setPanel(null);
     setFullscreen(true);
   };
+  // Resolve conflicts and loading errors in the normal panel. Fullscreen
+  // stays free of menus, including when a background request fails.
+  useLayoutEffect(() => {
+    if (fullscreen && (entry?.conflict || (data.error && !data.data))) {
+      closeBrowser.current?.();
+      closeBrowser.current = undefined;
+      setFullscreen(false);
+    }
+  }, [fullscreen, entry?.conflict, data.error, data.data]);
   const toggle = (name: "toc" | "settings") => {
     // Opening a panel cancels a still-pending turn. A late response may warm
     // the cache but must not move the reader or save a different chapter.
@@ -128,23 +142,18 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
     ? queue.volatile ? "待同步 · 仅本次会话" : "进度待同步"
     : cached ? "已缓存" : "在线阅读";
   const content = <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }} onTouchStart={screen.touch}>
-    {(!fullscreen || panel || !data.data || entry?.conflict) && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderBottomWidth: 1, borderColor: c.border }}>
+    {!fullscreen && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderBottomWidth: 1, borderColor: c.border }}>
       <Button colors={c} onPress={onExit}>书架</Button>
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 15, fontWeight: "600" }}>{book.title}</Text>
         <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11 }}>{status}</Text>
       </View>
-      {fullscreen ? <>
-        {panel === "toc" && <Button colors={c} onPress={() => setPanel(null)}>返回阅读</Button>}
-        <Button colors={c} onPress={exitFullscreen}>退出全屏</Button>
-      </> : <>
-        <Button colors={c} primary={panel === "toc"} disabled={!data.data}
-          onPress={() => toggle("toc")}>目录</Button>
-        <Button colors={c} primary={panel === "settings"}
-          onPress={() => toggle("settings")}>排版</Button>
-        {screen.mobile && <Button colors={c} disabled={!data.data || !!entry?.conflict}
-          onPress={enterFullscreen}>全屏</Button>}
-      </>}
+      <Button colors={c} primary={panel === "toc"} disabled={!data.data}
+        onPress={() => toggle("toc")}>目录</Button>
+      <Button colors={c} primary={panel === "settings"}
+        onPress={() => toggle("settings")}>排版</Button>
+      {screen.mobile && <Button colors={c} disabled={!data.data || !!entry?.conflict}
+        onPress={enterFullscreen}>全屏</Button>}
     </View>}
     {entry?.conflict ? <View style={{ padding: 16, gap: 12 }}>
       <Text style={{ color: c.foreground }}>另一台设备也更新了进度，请选择继续阅读的位置。</Text>
@@ -163,8 +172,11 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
       <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{prefs.mode === "page"
         ? Platform.OS === "web"
           ? "点击正文翻到下一页。阅读区内按 ← 或 ↑、滚轮向上翻上一页，按 → 或 ↓、滚轮向下翻下一页。翻页时保存进度。"
-          : "点击正文任意位置翻到下一页，点「上一页」返回。翻页时保存进度。"
+          : "单击正文翻到下一页，点「上一页」返回。翻页时保存进度。"
         : "上下滚动阅读，停止滚动后自动保存进度。"}</Text>
+      <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
+        双击正文进入或退出全屏。全屏时左滑前进，右滑返回。{prefs.mode === "page" ? "也可以上滑前进、下滑返回。" : "上下滑动仍可滚动正文。"}
+      </Text>
       {screen.mobile && <View style={{ gap: 8 }}>
         <Text style={{ color: c.foreground, fontWeight: "600" }}>阅读保亮</Text>
         {screen.available && <View style={{ flexDirection: "row", gap: 8 }}>
@@ -180,8 +192,9 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
       </View>}
       <Text style={{ color: c.foreground, fontWeight: "600" }}>阅读主题</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        {([["system","跟随系统"],["light","亮色"],["dark","暗色"],["eye","护眼"]] as const).map(([theme, label]) =>
-          <Button key={theme} colors={c} primary={prefs.theme === theme} onPress={() => updatePrefs({ ...prefs, theme })}>{label}</Button>)}
+        {([["system","跟随系统"],["light","亮色"],["dark","暗色"],["eye","护眼"],["sand","暖米黄"],["mist","浅青灰"]] as const).map(([theme, label]) =>
+          <Button key={theme} colors={theme === "system" ? colors : { ...colors, ...themes[theme] }}
+            primary={prefs.theme === theme} onPress={() => updatePrefs({ ...prefs, theme })}>{label}</Button>)}
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
         <Text style={{ color: c.foreground }}>字号 {prefs.fontSize}</Text>
@@ -198,10 +211,7 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
       ? <ChapterDirectory chapters={data.data.chapters} page={page} colors={c}
         onSelect={next => { if (next === page && lastShown.current.offset === 0) setPanel(null); else go({ page: next, offset: 0 }); }} />
       : <Page book={book} colors={c} prefs={prefs} target={waiting ? displayed.current : target} title={data.data.title}
-          fullscreen={fullscreen ? {
-            directory: () => toggle("toc"), settings: () => toggle("settings"), exit: exitFullscreen,
-            notice: loadingStatus ? "加载中" : pendingStatus ? "待同步" : undefined,
-          } : undefined}
+          fullscreen={fullscreen} toggleFullscreen={fullscreen ? exitFullscreen : enterFullscreen}
           remember={remember} onActivity={screen.touch}
           saveScroll={position => queue.turn(book, position)}
           text={book.format === "EPUB" && data.data.text.startsWith(data.data.title + "\n")
@@ -214,18 +224,18 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
       </View> : <Text style={{ color: c.foregroundMuted, padding: 24 }}>正在打开正文…</Text>}
   </View>;
   return fullscreen
-    ? <FullscreenReader colors={c} onClose={() => panel ? setPanel(null) : exitFullscreen()}>{content}</FullscreenReader>
+    ? <FullscreenReader colors={c} onClose={exitFullscreen}>{content}</FullscreenReader>
     : content;
 }
 
 // Server pages are immutable text blocks. Render the entire block at its true
 // width so line wrapping is identical on both sides of every screen boundary.
 // A non-scrollable window exposes an integral number of lines at a time.
-function Page({ book, colors: c, prefs, target: requested, title: heading, text: body, go, remember, onActivity, saveScroll, fullscreen }: {
+function Page({ book, colors: c, prefs, target: requested, title: heading, text: body, go, remember, onActivity, saveScroll, fullscreen, toggleFullscreen }: {
   book: Book; colors: Colors; prefs: Preferences; target: Target; title: string; text: string;
   go: (position: Position) => void;
   remember: (position: Position) => void; onActivity: () => void; saveScroll: (position: Position) => void;
-  fullscreen?: FullscreenActions;
+  fullscreen: boolean; toggleFullscreen: () => void;
 }) {
   const lineHeight = Math.round(prefs.lineHeight * prefs.fontSize);
   const fontFamily = prefs.serif ? Platform.OS === "android" ? "serif" : Platform.OS === "ios" ? "Songti SC" : "Songti SC, SimSun, serif" : undefined;
@@ -284,6 +294,10 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
     else go({ page: page - 1, offset: scrolling ? 0 : 1 });
   };
   const pane = useRef<View>(null);
+  const surface = useRef<View>(null);
+  const gestures = useReadingGestures({ fullscreen, scrolling, position: target, previous, next, toggle: toggleFullscreen });
+  useLayoutEffect(() => bindReadingSurface(surface.current, scrolling, fullscreen, toggleFullscreen, gestures.secondTouch),
+    [scrolling, fullscreen, toggleFullscreen, gestures.secondTouch]);
   const turns = useRef({ previous, next });
   useLayoutEffect(() => { turns.current = { previous, next }; });
   // Keep the same wheel gesture across re-renders, including sync updates
@@ -297,13 +311,15 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
   }, [scrolling]);
   const progress = last ? 100 : Math.floor(100 * (page + (layout.starts[start] ?? 0) / Math.max(1, text.length)) / book.pageCount);
   return <View ref={pane} tabIndex={!scrolling && Platform.OS === "web" ? -1 : undefined} style={{ flex: 1, minHeight: 0 }}>
+    <View ref={surface} testID="reading-surface" style={{ flex: 1, minHeight: 0 }} {...gestures.handlers}>
     {scrolling ? <ScrollBody key={`${page}:${target.offset}:${target.charOffset}`} target={target}
       onMove={position => { onActivity(); remember(position); }} save={saveScroll}
-      title={title} text={text} colors={c} bodyStyle={bodyStyle} last={last} next={next} />
-    : <Pressable accessibilityRole="button" accessibilityLabel={last ? "全书完" : "点击正文下一页"} onPress={next}
-      style={{ flex: 1, minHeight: 0, paddingHorizontal: 16, paddingVertical: 10 }}>
+      title={title} text={text} colors={c} bodyStyle={bodyStyle} last={last} next={next} fullscreen={fullscreen} total={book.pageCount} />
+    : <Pressable accessibilityRole="button" accessibilityLabel={last ? "全书完" : "点击正文下一页"}
+      onPress={event => gestures.click(event.nativeEvent)}
+      style={{ flex: 1, minHeight: 0, paddingHorizontal: 16, paddingTop: 10, paddingBottom: fullscreen ? 25 : 10 }}>
       <View style={{ flex: 1, width: "100%", maxWidth: 820, alignSelf: "center", gap: 8 }} pointerEvents="none">
-        <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{title}</Text>
+        {!fullscreen && <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{title}</Text>}
         <View onLayout={event => {
           const size = event.nativeEvent.layout;
           setViewport({ width: size.width, height: size.height });
@@ -324,10 +340,11 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
           {height > 0 && !ready && lines > 0 && <Text style={{ color: c.foregroundMuted }}>请增大窗口高度或缩小字号。</Text>}
         </View>
       </View>
+      {fullscreen && <FullscreenProgress page={page} total={book.pageCount} colors={c}
+        offset={last && ready ? 1 : (layout.starts[start] ?? 0) / Math.max(text.length, 1)} />}
     </Pressable>}
-    {fullscreen ? <FullscreenBar colors={c} actions={fullscreen} previous={previous} next={next}
-      first={!ready || first} last={!ready || last} progress={scrolling ? `${page + 1}/${book.pageCount}` : ready ? `${progress}%` : "…"} />
-    : <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderTopWidth: 1, borderColor: c.border }}>
+    </View>
+    {!fullscreen && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderTopWidth: 1, borderColor: c.border }}>
       <Button colors={c} disabled={!ready || first} onPress={previous}>上一页</Button>
       <View style={{ flex: 1, alignItems: "center" }}>
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{scrolling ? `${page + 1} / ${book.pageCount}` : ready ? last ? "全书完" : `${progress}%` : "…"}</Text>
@@ -337,12 +354,14 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
   </View>;
 }
 
-function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, last, next }: {
+function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, last, next, fullscreen, total }: {
   target: Position; onMove: (p: Position) => void; save: (p: Position) => void;
   text: string; title: string; colors: Colors; last: boolean; next: () => void;
+  fullscreen: boolean; total: number;
   bodyStyle: { fontFamily?: string; lineHeight: number; fontSize: number; color: string };
 }) {
   const ref = useRef<ScrollView>(null);
+  const [fraction, setFraction] = useState(target.offset);
   const layout = useRef({
     viewport: 0, content: 0, y: 0, offset: target.offset, charOffset: target.charOffset,
     textY: -1, textHeight: 0, starts: [] as number[],
@@ -369,9 +388,11 @@ function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, l
       const line = lineAt(size.starts, size.charOffset);
       size.y = Math.min(limit, size.textY + line * rowHeight());
     } else size.y = limit * size.offset;
+    if (fullscreen) setFraction(limit > 0 ? size.y / limit : last ? 1 : 0);
     ref.current?.scrollTo({ y: size.y, animated: false });
   };
-  return <ScrollView ref={ref} style={{ flex: 1 }} scrollEventThrottle={80}
+  return <><ScrollView ref={ref} style={{ flex: 1, marginBottom: fullscreen ? 25 : 0 }}
+    showsVerticalScrollIndicator={!fullscreen} scrollEventThrottle={80}
     onLayout={e => { layout.current.viewport = e.nativeEvent.layout.height; restore(); }}
     onContentSizeChange={(_, height) => { layout.current.content = height; restore(); }}
     onScroll={event => {
@@ -382,6 +403,7 @@ function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, l
       if (Math.abs(y - size.y) < 1) return;
       size.y = y;
       size.offset = y / range;
+      if (fullscreen) setFraction(size.offset);
       const line = Math.floor((y - size.textY) / rowHeight());
       size.charOffset = size.textY >= 0 ? size.starts[line] : undefined;
       dirty.current = { page: target.page, offset: size.offset, charOffset: size.charOffset };
@@ -390,15 +412,17 @@ function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, l
       timer.current = setTimeout(flush, 650);
     }}>
     <View style={{ paddingHorizontal: 16, paddingVertical: 12, maxWidth: 852, width: "100%", alignSelf: "center", gap: 12 }}>
-      <Text style={{ color: c.foreground, fontSize: bodyStyle.fontSize + 3, fontWeight: "600", fontFamily: bodyStyle.fontFamily }}>{title}</Text>
-      <MeasuredText selectable style={bodyStyle} text={text} anchor={target.charOffset} lineHeight={bodyStyle.lineHeight}
+      {!fullscreen && <Text style={{ color: c.foreground, fontSize: bodyStyle.fontSize + 3, fontWeight: "600", fontFamily: bodyStyle.fontFamily }}>{title}</Text>}
+      <MeasuredText selectable={!fullscreen} style={bodyStyle} text={text} anchor={target.charOffset} lineHeight={bodyStyle.lineHeight}
         onLayout={e => {
           layout.current.textY = e.nativeEvent.layout.y;
           layout.current.textHeight = e.nativeEvent.layout.height;
           restore();
         }}
         onLines={lines => { layout.current.starts = lines.starts; restore(); }} />
-      <Button colors={c} disabled={last} onPress={next}>{last ? "全书完" : "继续下一页 →"}</Button>
+      {!fullscreen && <Button colors={c} disabled={last} onPress={next}>{last ? "全书完" : "继续下一页 →"}</Button>}
     </View>
-  </ScrollView>;
+  </ScrollView>
+    {fullscreen && <FullscreenProgress page={target.page} offset={fraction} total={total} colors={c} />}
+  </>;
 }

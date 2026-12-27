@@ -16,7 +16,7 @@ export const preferencesSchema = z.object({
   fontSize: z.number().int().min(16).max(32).default(22),
   lineHeight: z.number().min(1.4).max(2.4).default(1.9),
   serif: z.boolean().default(true),
-  theme: z.enum(["system", "light", "dark", "eye"]).default("system"),
+  theme: z.enum(["system", "light", "dark", "eye", "sand", "mist"]).default("system"),
   mode: z.enum(["scroll", "page"]).default("scroll"),
   keepAwake: z.boolean().default(true),
 });

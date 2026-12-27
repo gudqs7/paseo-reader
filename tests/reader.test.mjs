@@ -101,7 +101,30 @@ function mockNativeScreen() {
   } } };
 }
 
-test("mobile fullscreen covers its parent, preserves page start, and keeps reading controls usable", async t => {
+async function doubleTap(page) {
+  const area = page.getByTestId("reading-surface");
+  await area.tap();
+  await area.tap();
+}
+
+async function swipe(page, dx, dy) {
+  const bounds = await page.getByTestId("reading-surface").boundingBox();
+  const input = await page.context().newCDPSession(page);
+  const send = (type, fraction) => input.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{
+      x: bounds.x + bounds.width / 2 + fraction * dx,
+      y: bounds.y + bounds.height / 2 + fraction * dy,
+    }],
+  });
+  try {
+    await send("touchStart", 0);
+    await send("touchMove", 0.45);
+    await send("touchMove", 1);
+    await send("touchEnd", 1);
+  } finally { await input.detach(); }
+}
+
+test("mobile fullscreen covers its parent, hides menus and supports double taps and swipes", async t => {
   const { page, state, open, button, click } = await setup(t, "全屏阅读", 390, 844, 80, true, {
     init: mockNativeScreen, preferences: { mode: "page", theme: "eye" },
   });
@@ -111,10 +134,16 @@ test("mobile fullscreen covers its parent, preserves page start, and keeps readi
   await expect.poll(() => state.turns.length).toBe(1);
   const first = (await visibleText(page)).slice(0, 20);
   const full = page.getByTestId("reader-fullscreen");
-  await click("全屏");
+  await doubleTap(page);
   await expect(full).toBeVisible();
   await expect.poll(() => full.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 844 });
   await expect(button("书架")).toHaveCount(0);
+  for (const name of ["目录", "排版", "退出全屏", "上一页", "下一页", "全屏"]) await expect(button(name)).toHaveCount(0);
+  await expect(page.getByText("第1章 示例", { exact: true })).toHaveCount(0);
+  const progress = page.getByTestId("fullscreen-progress");
+  await expect(progress).toHaveText(/^\d+\.\d{2}%$/);
+  const box = await progress.boundingBox();
+  assert.ok(box.x + box.width > 365 && box.y + box.height > 825);
   await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
   assert.equal(state.turns.length, 1);
   assert.equal(await page.evaluate(() => window.power.acquired.length), 1);
@@ -122,27 +151,35 @@ test("mobile fullscreen covers its parent, preserves page start, and keeps readi
   await expect.poll(() => state.turns.length).toBe(2);
   const next = (await visibleText(page)).slice(0, 20);
   assert.notEqual(next, first);
-  await click("上一页");
+  await swipe(page, 110, 5);
   await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
-  await click("目录");
-  await expect(button("跳转章节 第1章 示例")).toBeInViewport();
-  await click("返回阅读");
+  await swipe(page, 2, -120);
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(next);
+  await swipe(page, 0, 125);
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  await swipe(page, -120, 0);
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(next);
+  await swipe(page, 125, 0);
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  await expect.poll(() => state.turns.length).toBe(7);
+  await doubleTap(page);
+  await expect(full).toHaveCount(0);
   await click("排版");
   await click("暗色");
   await click("返回阅读");
+  await click("全屏");
   await expect(full).toHaveCSS("background-color", "rgb(23, 25, 30)");
   await page.setViewportSize({ width: 844, height: 390 });
   await expect.poll(() => full.boundingBox()).toEqual({ x: 0, y: 0, width: 844, height: 390 });
   await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
   await page.setViewportSize({ width: 320, height: 640 });
-  for (const label of ["退出全屏", "上一页", "下一页", "目录", "排版"]) {
-    await expect(button(label)).toBeInViewport({ ratio: 0.99 });
-  }
-  await click("退出全屏");
+  await expect(progress).toBeInViewport({ ratio: 0.99 });
+  await doubleTap(page);
   await expect(full).toHaveCount(0);
   await expect(button("书架")).toBeVisible();
   await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
-  assert.equal(state.turns.length, 3);
+  await page.waitForTimeout(320);
+  assert.equal(state.turns.length, 7);
 });
 
 test("fullscreen restores scroll position, handles back and falls back to viewport when browser refuses", async t => {
@@ -167,13 +204,16 @@ test("fullscreen restores scroll position, handles back and falls back to viewpo
   });
   const first = await topLine();
   assert.ok(first);
-  await click("全屏");
+  await doubleTap(page);
   await expect(page.getByTestId("reader-fullscreen")).toBeVisible();
   await expect.poll(topLine).toBe(first);
-  await click("目录");
-  await page.keyboard.press("Escape");
-  await expect(page.getByTestId("reader-fullscreen")).toBeVisible();
-  await expect(button("继续下一页 →")).toBeAttached();
+  await expect(button("继续下一页 →")).toHaveCount(0);
+  await expect(page.getByTestId("fullscreen-progress")).toHaveText(/^\d+\.\d{2}%$/);
+  await doubleTap(page);
+  await expect(button("全屏")).toBeVisible();
+  await expect.poll(topLine).toBe(first);
+  await click("全屏");
+  await expect(page.getByRole("dialog")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(button("全屏")).toBeVisible();
   await expect.poll(topLine).toBe(first);
@@ -206,15 +246,88 @@ test("mobile browser fullscreen keeps legacy page starts and follows browser exi
   await expect(button("上一页")).toBeEnabled();
   const first = (await visibleText(page)).slice(0, 20);
   await click("全屏");
-  await expect(button("退出全屏")).toBeVisible();
+  await expect(page.getByTestId("fullscreen-progress")).toBeVisible();
   assert.equal(await page.evaluate(() => !!document.fullscreenElement), true);
   await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
   await page.evaluate(() => document.exitFullscreen());
   await expect(button("全屏")).toBeVisible();
   await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
   await click("全屏");
-  await click("退出全屏");
+  await page.getByTestId("reading-surface").dblclick();
+  await expect(button("全屏")).toBeVisible();
   assert.equal(await page.evaluate(() => !!document.fullscreenElement), false);
+  assert.equal(state.turns.length, 0);
+});
+
+test("fullscreen web swipes turn once, ignore small drags and never treat a double tap as a turn", async t => {
+  const { page, button, open, click, state } = await setup(t, "滑动翻页", 390, 844, 12, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await open();
+  await click("目录");
+  await click("跳转章节 第5章 示例");
+  await expect(button("下一页")).toBeEnabled();
+  await doubleTap(page);
+  const progress = page.getByTestId("fullscreen-progress");
+  await expect(progress).toHaveText("33.33%");
+  await page.waitForTimeout(350);
+  await swipe(page, -22, 0);
+  await page.waitForTimeout(350);
+  assert.equal(state.turns.length, 1);
+  await swipe(page, -125, 4);
+  await expect(progress).toHaveText("41.67%");
+  await swipe(page, 0, -105);
+  await expect(progress).toHaveText("50.00%");
+  await swipe(page, 4, 110);
+  await expect(progress).toHaveText("41.67%");
+  await swipe(page, 115, 0);
+  await expect(progress).toHaveText("33.33%");
+  await doubleTap(page);
+  await expect(button("全屏")).toBeVisible();
+  await page.waitForTimeout(350);
+  assert.deepEqual(state.turns.map(turn => turn.position.page), [4, 5, 6, 5, 4]);
+});
+
+test("fullscreen scrolling keeps vertical scrolling and changes blocks on horizontal swipes", async t => {
+  const { page, open, click, state } = await setup(t, "全屏滚动手势", 390, 844, 5, false, { touch: true });
+  await open();
+  await click("全屏");
+  const progress = page.getByTestId("fullscreen-progress");
+  await expect(progress).toHaveText("0.00%");
+  await swipe(page, 0, -145);
+  await expect.poll(() => state.turns.length).toBe(1);
+  assert.equal(state.turns[0].position.page, 0);
+  assert.ok(state.turns[0].position.offset > 0);
+  await expect(progress).not.toHaveText("0.00%");
+  await swipe(page, -125, 0);
+  await expect(page.getByText("短章正文2", { exact: true })).toBeVisible();
+  await expect(progress).toHaveText("20.00%");
+  await swipe(page, 125, 0);
+  await expect(page.getByText("行1 测试中文", { exact: false })).toBeVisible();
+  await doubleTap(page);
+  await expect(page.getByTestId("reader-fullscreen")).toHaveCount(0);
+});
+
+test("desktop double click preserves position, and both extra reading palettes persist in fullscreen", async t => {
+  const { page, button, open, click, state } = await setup(t, "护眼全屏", 760, 800, 6, false, {
+    preferences: { mode: "page" },
+  });
+  await open();
+  for (const [label, color] of [["暖米黄", "rgb(243, 231, 203)"], ["浅青灰", "rgb(220, 233, 236)"]]) {
+    await click("排版");
+    await click(label);
+    await click("返回阅读");
+    await click("书架");
+    await open();
+    const area = button("点击正文下一页");
+    await expect(button("下一页")).toBeEnabled();
+    await area.dblclick();
+    await expect(page.getByTestId("reader-fullscreen")).toHaveCSS("background-color", color);
+    await expect(page.getByTestId("fullscreen-progress")).toHaveText("0.00%");
+    await area.dblclick();
+    await expect(button("排版")).toBeVisible();
+  }
+  await page.waitForTimeout(340);
   assert.equal(state.turns.length, 0);
 });
 
@@ -676,14 +789,18 @@ test("a slow chapter turn keeps the last screen visible until its replacement is
     const clip = el.parentElement.getBoundingClientRect();
     return { top: text.top, end: text.bottom <= clip.bottom + 0.5 };
   });
-  for (let n = 0; n < 10 && !(await view()).end; n++) await body.click();
+  for (let n = 0; n < 10 && !(await view()).end; n++) {
+    const before = (await view()).top;
+    await body.click();
+    await expect.poll(async () => (await view()).top).toBeLessThan(before);
+  }
   const finalScreen = await view();
   assert.ok(finalScreen.end);
   const saved = state.turns.length;
   const prefetched = requests;
   await click("下一页");
-  await body.click();
-  await body.click();
+  await click("下一页");
+  await click("下一页");
   await page.waitForTimeout(240);
   assert.equal(state.turns.length, saved);
   assert.deepEqual(await view(), finalScreen);
@@ -762,7 +879,8 @@ test("scroll default, theme changes, paged viewport, no passive saves, directory
   await expect(button("继续下一页 →")).toBeAttached();
   await click("排版");
   await click("翻页");
-  for (const [name, color] of [["亮色","rgb(255, 254, 250)"],["暗色","rgb(23, 25, 30)"],["护眼","rgb(220, 235, 215)"]]) {
+  for (const [name, color] of [["亮色","rgb(255, 254, 250)"],["暗色","rgb(23, 25, 30)"],["暖米黄","rgb(243, 231, 203)"],
+    ["浅青灰","rgb(220, 233, 236)"],["护眼","rgb(220, 235, 215)"]]) {
     await click(name);
     assert.equal(await button("排版").evaluate(el => {
       for (let node = el.parentElement; node; node = node.parentElement) {
