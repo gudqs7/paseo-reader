@@ -1,4 +1,5 @@
 import { CHUNK_PAGES, type Book, type TxtChunk } from "../shared/library";
+import { Platform } from "react-native";
 
 type Chapter = NonNullable<TxtChunk["chapters"]>[number];
 type Cached = { book: Book; chapters: Chapter[] };
@@ -7,7 +8,7 @@ type Download = (args: { id: string; start: number }) => Promise<TxtChunk>;
 // Native clients have no IndexedDB in the plugin runtime. Keep an explicit
 // session cache there rather than claiming the download survives a restart.
 const memory = new Map<string, { meta: Cached; chunks: TxtChunk["pages"][] }>();
-export const persistent = typeof indexedDB !== "undefined";
+export const persistent = Platform.OS === "web" && typeof indexedDB !== "undefined";
 let connection: Promise<IDBDatabase> | undefined;
 
 function database() {

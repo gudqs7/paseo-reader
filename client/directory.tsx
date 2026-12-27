@@ -12,7 +12,11 @@ export function ChapterDirectory({ chapters, page, colors: c, onSelect }: {
   const [height, setHeight] = useState(0);
   const [top, setTop] = useState(0);
   const scroll = useRef<ScrollView>(null);
-  const current = chapters.findLast(chapter => chapter.page <= page);
+  // Older Hermes builds don't implement Array.prototype.findLast.
+  let current: Chapter | undefined;
+  for (let i = chapters.length - 1; i >= 0; i--) {
+    if (chapters[i].page <= page) { current = chapters[i]; break; }
+  }
   const search = filter.trim().toLowerCase();
   const rows = chapters.filter(chapter => chapter.title.toLowerCase().includes(search));
   const index = current ? rows.indexOf(current) : -1;

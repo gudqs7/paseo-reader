@@ -21,7 +21,7 @@ const client = new QueryClient();
 window.mount = (host = "test") => root.render(
   <QueryClientProvider client={client}>
     <PluginRpcProvider invoke={invoke}>
-      <Panel host={{ id: host, label: host }} layout={{ compact: true, platform: "web" }} theme={theme} />
+      <Panel host={{ id: host, label: host }} layout={{ compact: true, platform: window.testPlatform ?? "web" }} theme={theme} />
     </PluginRpcProvider>
   </QueryClientProvider>
 );

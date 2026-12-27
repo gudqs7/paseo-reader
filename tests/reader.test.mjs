@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,6 +11,7 @@ const directory = await mkdtemp(join(tmpdir(), "novel-reader-test-"));
 process.env.PASEO_HOME = directory;
 let browser;
 let script;
+let iosScript;
 let server;
 const handlers = new Map();
 before(async () => {
@@ -20,11 +21,40 @@ before(async () => {
   server = module.default.default({ handle(contract, handler) {
     handlers.set(contract.name, async input => contract.output.parse(await handler(contract.input.parse(input))));
   } });
-  const result = await build({
+  const options = {
     entryPoints: ["tests/browser.jsx"], platform: "browser", bundle: true, write: false, jsx: "automatic",
     alias: { "react-native": "react-native-web" }, define: { "process.env.NODE_ENV": '"production"', __DEV__: "false" },
-  });
-  script = result.outputFiles[0].text;
+  };
+  script = (await build(options)).outputFiles[0].text;
+  // Keep the test renderer in Chromium, but give plugin code the native
+  // globals: window exists without DOM events and browser storage is absent.
+  iosScript = (await build({ ...options, plugins: [{
+    name: "native-environment",
+    setup(builder) {
+      builder.onLoad({ filter: /[\\/]client[\\/][^\\/]+\.tsx?$/ }, async ({ path }) => {
+        if (path.includes("node_modules")) return;
+        const source = await readFile(path, "utf8");
+        return { loader: "tsx", contents: `
+          const window = {}, globalThis = window, indexedDB = undefined, localStorage = undefined;
+          ${source.replaceAll('from "react-native"', 'from "mock-native"')}
+        ` };
+      });
+      builder.onResolve({ filter: /^mock-native$/ }, () => ({ path: "ios", namespace: "native" }));
+      builder.onLoad({ filter: /.*/, namespace: "native" }, () => ({
+        resolveDir: process.cwd(),
+        contents: `
+          export * from "react-native-web";
+          export const Platform = { OS: "ios" };
+          export const AppState = {
+            addEventListener(name, callback) {
+              window.resumeReader = () => callback("active");
+              return { remove() { delete window.resumeReader; } };
+            }
+          };
+        `,
+      }));
+    },
+  }] })).outputFiles[0].text;
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
 });
 after(async () => {
@@ -33,7 +63,7 @@ after(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-async function setup(t, title, width = 360, height = 660, length = 80) {
+async function setup(t, title, width = 360, height = 660, length = 80, ios = false) {
   const path = join(directory, title + ".txt");
   const chapters = Array.from({ length }, (_, index) =>
     `第${index + 1}章 示例\n` + (index === 0 ? Array.from({ length: 42 }, (_, line) =>
@@ -59,11 +89,38 @@ async function setup(t, title, width = 360, height = 660, length = 80) {
   const button = name => page.getByRole("button", { name, exact: true });
   const click = name => button(name).click({ timeout: 4000 });
   const open = () => click("阅读 " + title);
-  const start = async () => { await page.addScriptTag({ content: script }); await expect(button("导入小说")).toBeVisible(); };
+  const start = async () => {
+    if (ios) await page.evaluate(() => { window.testPlatform = "ios"; Array.prototype.findLast = undefined; });
+    await page.addScriptTag({ content: ios ? iosScript : script });
+    await expect(button("导入小说")).toBeVisible();
+  };
   await start();
   await expect(button("阅读 " + title)).toBeVisible();
   return { page, state, book, button, click, open, start };
 }
+
+test("iOS-like runtime without DOM events, browser storage or findLast", async t => {
+  const { page, state, button, click, open } = await setup(t, "手机", 390, 844, 80, true);
+  await click("缓存 TXT（仅本次会话）");
+  await expect(button("移除本机缓存")).toBeVisible();
+  await open();
+  await click("排版");
+  await click("翻页");
+  await click("返回阅读");
+  state.offline = true;
+  await click("目录");
+  await click("跳转章节 第33章 示例");
+  await expect(page.getByText("短章正文33")).toBeVisible();
+  await click("点击正文下一页");
+  await expect(page.getByText("短章正文34")).toBeVisible();
+  await expect(page.getByText("待同步 · 仅本次会话")).toBeVisible();
+  state.offline = false;
+  await page.evaluate(() => window.resumeReader());
+  await expect.poll(() => state.turns.length).toBe(1);
+  assert.equal(state.turns[0].position.page, 33);
+  await page.dispatchEvent("body", "pagehide", { bubbles: true });
+  await expect.poll(() => page.evaluate(() => typeof window.resumeReader)).toBe("undefined");
+});
 
 test("scroll default, theme changes, paged viewport, no passive saves, directory and boundaries", async t => {
   const { page, state, button, click, open } = await setup(t, "分页");

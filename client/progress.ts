@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { browserStorage, watchReconnect } from "./web";
 import { bookSchema, preferencesSchema, type Book, type Position, type Preferences, type Progress } from "../shared/library";
 
 const entrySchema = z.object({
@@ -12,123 +13,129 @@ type Send = (input: Progress) => Promise<{ ok: boolean; book: Book }>;
 const storageKey = (host: string) => "novel-reader:v1:" + JSON.stringify(host);
 
 export function localPreferences(host: string) {
-  try { return preferencesSchema.parse(JSON.parse(localStorage.getItem(storageKey(host) + ":prefs") ?? "{}")); }
+  try { return preferencesSchema.parse(JSON.parse(browserStorage()?.getItem(storageKey(host) + ":prefs") ?? "{}")); }
   catch { return preferencesSchema.parse({}); }
 }
 export function rememberPreferences(host: string, prefs: Preferences) {
-  try { localStorage.setItem(storageKey(host) + ":prefs", JSON.stringify(prefs)); } catch { /* Session only. */ }
+  try { browserStorage()?.setItem(storageKey(host) + ":prefs", JSON.stringify(prefs)); } catch { /* Session only. */ }
 }
 
 // One sender per book across panels. Keep the newest turn even when an earlier
 // request finishes later, and retry independently of the reader's lifetime.
-export class ProgressQueue {
-  private entries = new Map<string, Entry>();
-  private sending = new Set<string>();
-  private listeners = new Set<() => void>();
-  private timer?: ReturnType<typeof setInterval>;
-  private stopped = false;
-  private revision = 0;
-  volatile = false;
-  constructor(private host: string, private send: Send) {
-    try {
-      const saved = JSON.parse(localStorage.getItem(storageKey(host)) ?? "[]");
-      for (const entry of entrySchema.array().parse(saved)) this.entries.set(entry.book.id, entry);
-    } catch { this.volatile = true; }
-  }
+export type ProgressQueue = ReturnType<typeof createProgressQueue>;
 
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
+// Use a closure because native Paseo loads the bundle without Metro's class transform.
+export function createProgressQueue(host: string, send: Send) {
+  const entries = new Map<string, Entry>();
+  const sending = new Set<string>();
+  const listeners = new Set<() => void>();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let stopped = false;
+  let unwatch: (() => void) | undefined;
+  let revision = 0;
+  let volatile = false;
+  try {
+    const storage = browserStorage();
+    volatile = !storage;
+    const saved = JSON.parse(storage?.getItem(storageKey(host)) ?? "[]");
+    for (const entry of entrySchema.array().parse(saved)) entries.set(entry.book.id, entry);
+  } catch { volatile = true; }
+
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
   };
-  snapshot = () => this.revision;
-  entry(id: string) { return this.entries.get(id); }
+  const snapshot = () => revision;
 
-  current(book: Book): Book {
-    const entry = this.entry(book.id);
+  function current(book: Book): Book {
+    const entry = entries.get(book.id);
     if (!entry) return book;
     if (entry.pending) return entry.book;
     return entry.book.lastReadAt > book.lastReadAt ? entry.book : book;
   }
 
-  readTime(book: Book) {
-    const entry = this.entry(book.id);
+  function readTime(book: Book) {
+    const entry = entries.get(book.id);
     return entry?.pending ? entry.time : book.lastReadAt;
   }
 
-  start() {
-    if (typeof window !== "undefined") {
-      window.addEventListener("online", this.flush);
-      window.addEventListener("focus", this.flush);
-    }
-    this.flush();
+  function start() {
+    if (stopped) return;
+    unwatch ??= watchReconnect(flush);
+    flush();
   }
-  stop() {
-    this.stopped = true;
-    clearInterval(this.timer);
-    if (typeof window !== "undefined") {
-      window.removeEventListener("online", this.flush);
-      window.removeEventListener("focus", this.flush);
-    }
+  function stop() {
+    stopped = true;
+    clearInterval(timer);
+    unwatch?.();
+    unwatch = undefined;
   }
 
-  private update(entry: Entry) {
-    if (this.stopped) return;
-    this.entries.set(entry.book.id, entry);
+  function update(entry: Entry) {
+    if (stopped) return;
+    entries.set(entry.book.id, entry);
     try {
-      localStorage.setItem(storageKey(this.host), JSON.stringify([...this.entries.values()]));
-      this.volatile = false;
-    } catch { this.volatile = true; }
-    this.revision++;
-    this.listeners.forEach(listener => listener());
+      const storage = browserStorage();
+      storage?.setItem(storageKey(host), JSON.stringify([...entries.values()]));
+      volatile = !storage;
+    } catch { volatile = true; }
+    revision++;
+    listeners.forEach(listener => listener());
   }
 
-  turn(book: Book, position: Position) {
-    const old = this.entry(book.id);
+  function turn(book: Book, position: Position) {
+    const old = entries.get(book.id);
     // A pending item's display time comes from the device. Only compare
     // timestamps issued by the server, even if the device clock is ahead.
-    const base = this.current(book);
+    const base = current(book);
     const time = Date.now();
-    this.update({
+    update({
       book: { ...base, position }, time, conflict: old?.conflict,
       pending: old?.pending ?? time.toString(36) + "-" + Math.random().toString(36).slice(2),
     });
-    this.flush();
+    flush();
   }
 
-  resolve(id: string, keepLocal: boolean) {
-    const entry = this.entry(id);
+  function resolve(id: string, keepLocal: boolean) {
+    const entry = entries.get(id);
     if (!entry?.conflict) return;
     const book = entry.conflict;
-    this.update({ book, time: book.lastReadAt });
-    if (keepLocal) this.turn(book, entry.book.position);
+    update({ book, time: book.lastReadAt });
+    if (keepLocal) turn(book, entry.book.position);
   }
 
-  flush = () => {
-    if (this.stopped) return;
+  const flush = () => {
+    if (stopped) return;
     let pending = false;
-    for (const [id, entry] of this.entries) {
+    for (const [id, entry] of entries) {
       if (!entry.pending || entry.conflict) continue;
       pending = true;
-      if (!this.sending.has(id)) void this.sync(id, entry);
+      if (!sending.has(id)) void sync(id, entry);
     }
-    if (pending && !this.timer) this.timer = setInterval(this.flush, 10000);
-    if (!pending) { clearInterval(this.timer); this.timer = undefined; }
+    if (pending && !timer) timer = setInterval(flush, 10000);
+    if (!pending) { clearInterval(timer); timer = undefined; }
   };
 
-  private async sync(id: string, entry: Entry) {
-    this.sending.add(id);
+  async function sync(id: string, entry: Entry) {
+    sending.add(id);
     try {
-      const { ok, book } = await this.send({
+      const { ok, book } = await send({
         id, position: entry.book.position, base: entry.book.lastReadAt, syncId: entry.pending,
       });
-      const latest = this.entries.get(id)!;
-      if (!ok) this.update({ ...latest, conflict: book });
-      else if (latest === entry) this.update({ book, time: book.lastReadAt });
-      else this.update({ ...latest, book: { ...book, position: latest.book.position } });
+      const latest = entries.get(id)!;
+      if (!ok) update({ ...latest, conflict: book });
+      else if (latest === entry) update({ book, time: book.lastReadAt });
+      else update({ ...latest, book: { ...book, position: latest.book.position } });
     } catch {
       // Leave the durable entry queued even if the transport is still down.
       return;
-    } finally { this.sending.delete(id); }
-    this.flush();
+    } finally { sending.delete(id); }
+    flush();
   }
+
+  return {
+    subscribe, snapshot, current, readTime, start, stop, turn, resolve,
+    entry: (id: string) => entries.get(id),
+    get volatile() { return volatile; },
+  };
 }

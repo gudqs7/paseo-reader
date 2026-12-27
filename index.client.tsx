@@ -1,6 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { LibraryPanel } from "./client/library";
-import { ProgressQueue } from "./client/progress";
+import { createProgressQueue, type ProgressQueue } from "./client/progress";
 import { savePosition } from "./shared/library";
 import { useEffect } from "react";
 
@@ -16,7 +16,7 @@ export default function contribute(client: PluginClientContext) {
       const id = props.host.id;
       let queue = queues.get(id);
       if (!queue) {
-        queue = new ProgressQueue(id, input => client.rpc(savePosition, input));
+        queue = createProgressQueue(id, input => client.rpc(savePosition, input));
         queues.set(id, queue);
       }
       useEffect(() => { queue.start(); }, [queue]);

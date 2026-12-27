@@ -1,4 +1,28 @@
-import { Platform } from "react-native";
+import { AppState, Platform } from "react-native";
+
+// React Native aliases window to the JS global. Its presence does not mean
+// DOM events, IndexedDB or localStorage are available.
+export function watchReconnect(retry: () => void): () => void {
+  if (Platform.OS !== "web") {
+    const subscription = AppState?.addEventListener?.("change", state => {
+      if (state === "active") retry();
+    });
+    return () => subscription?.remove?.();
+  }
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function"
+      || typeof window.removeEventListener !== "function") return () => {};
+  window.addEventListener("online", retry);
+  window.addEventListener("focus", retry);
+  return () => {
+    window.removeEventListener("online", retry);
+    window.removeEventListener("focus", retry);
+  };
+}
+
+export function browserStorage() {
+  if (Platform.OS !== "web") return undefined;
+  try { return globalThis.localStorage; } catch { return undefined; }
+}
 
 // Browser APIs stay in this adapter; native clients never access the document.
 interface BrowserFile {
