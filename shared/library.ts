@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const MAX_BOOK_BYTES = 50 * 1024 * 1024;
 export const UPLOAD_CHUNK_BYTES = 192 * 1024;
+export const MAX_FULLSCREEN_BOTTOM_LINES = 20;
 export const encodingSchema = z.enum(["auto", "utf-8", "gb18030", "utf-16le", "utf-16be"]).default("auto");
 export type Encoding = z.infer<typeof encodingSchema>;
 export const bookId = z.string().regex(/^[a-f0-9]{24}$/);
@@ -15,6 +16,7 @@ export const positionSchema = z.object({
 export const preferencesSchema = z.object({
   fontSize: z.number().int().min(16).max(32).default(22),
   lineHeight: z.number().min(1.4).max(2.4).default(1.9),
+  fullscreenBottomLines: z.number().int().min(0).max(MAX_FULLSCREEN_BOTTOM_LINES).default(0),
   serif: z.boolean().default(true),
   theme: z.enum(["system", "light", "dark", "eye", "sand", "mist"]).default("system"),
   mode: z.enum(["scroll", "page"]).default("scroll"),

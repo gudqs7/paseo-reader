@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Animated, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc } from "@getpaseo/plugin/client";
-import { readPage, savePreferences, type Book, type Position, type Preferences } from "../shared/library";
+import { MAX_FULLSCREEN_BOTTOM_LINES, readPage, savePreferences, type Book, type Position, type Preferences } from "../shared/library";
 import { cachedPage } from "./cache";
 import { rememberPreferences, type ProgressQueue } from "./progress";
 import { Button, ErrorMessage, percent, type Colors } from "./ui";
@@ -234,6 +234,17 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
         <Button colors={c} primary={prefs.serif} onPress={() => updatePrefs({ ...prefs, serif: !prefs.serif })}>{prefs.serif ? "宋体" : "系统字体"}</Button>
         <Button colors={c} onPress={() => updatePrefs({ ...prefs, lineHeight: prefs.lineHeight === 1.9 ? 2.2 : prefs.lineHeight === 2.2 ? 1.6 : 1.9 })}>行距 {prefs.lineHeight}</Button>
       </View>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <Text style={{ color: c.foreground }}>全屏底部留空</Text>
+        <Button colors={c} label="减少全屏底部留空" disabled={prefs.fullscreenBottomLines <= 0}
+          onPress={() => updatePrefs({ ...prefs, fullscreenBottomLines: Math.max(0, prefs.fullscreenBottomLines - 1) })}>−</Button>
+        <Text style={{ color: c.foreground }}>{prefs.fullscreenBottomLines} 行</Text>
+        <Button colors={c} label="增加全屏底部留空" disabled={prefs.fullscreenBottomLines >= MAX_FULLSCREEN_BOTTOM_LINES}
+          onPress={() => updatePrefs({ ...prefs, fullscreenBottomLines: Math.min(MAX_FULLSCREEN_BOTTOM_LINES, prefs.fullscreenBottomLines + 1) })}>＋</Button>
+      </View>
+      <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
+        全屏时在正文下方空出指定行数，可放视频小窗；不改变阅读进度。
+      </Text>
       <ErrorMessage error={prefsError} colors={c} />
       <Button colors={c} onPress={() => setPanel(null)}>返回阅读</Button>
     </ScrollView> : data.data ? panel === "toc"
@@ -270,6 +281,7 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
   fullscreen: boolean; toggleFullscreen: () => void;
 }) {
   const lineHeight = Math.round(prefs.lineHeight * prefs.fontSize);
+  const fullscreenBottom = fullscreen ? Math.max(25, prefs.fullscreenBottomLines * lineHeight) : 0;
   const fontFamily = prefs.serif ? Platform.OS === "android" ? "serif" : Platform.OS === "ios" ? "Songti SC" : "Songti SC, SimSun, serif" : undefined;
   const bodyStyle = { fontSize: prefs.fontSize, lineHeight, fontFamily, includeFontPadding: false, color: c.foreground };
   const scrolling = prefs.mode === "scroll";
@@ -368,10 +380,11 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
         style={{ flex: 1, minHeight: 0, transform: [{ translateX: slide.x }] }}>
         {scrolling ? <ScrollBody target={target}
           onMove={position => { onActivity(); remember(position); }} save={saveScroll}
-          title={title} text={text} colors={c} bodyStyle={bodyStyle} last={last} next={next} fullscreen={fullscreen} setFraction={setScrollFraction} />
+          title={title} text={text} colors={c} bodyStyle={bodyStyle} last={last} next={next} fullscreen={fullscreen}
+          bottomPadding={fullscreenBottom} setFraction={setScrollFraction} />
         : <Pressable accessibilityRole="button" accessibilityLabel={last ? "全书完" : "点击正文下一页"}
           onPress={event => gestures.click(event.nativeEvent)}
-          style={{ flex: 1, minHeight: 0, paddingHorizontal: 16, paddingTop: 10, paddingBottom: fullscreen ? 25 : 10 }}>
+          style={{ flex: 1, minHeight: 0, paddingHorizontal: 16, paddingTop: 10, paddingBottom: fullscreen ? fullscreenBottom : 10 }}>
           <View style={{ flex: 1, width: "100%", maxWidth: 820, alignSelf: "center", gap: 8 }} pointerEvents="none">
             {!fullscreen && <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{title}</Text>}
             <View onLayout={event => {
@@ -397,7 +410,8 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
         </Pressable>}
       </Animated.View>
       {slide.sheet && <PagePreview key={`${slide.sheet.source}:${slide.sheet.direction}`} sheet={slide.sheet}
-        style={bodyStyle} colors={c} lineHeight={lineHeight} scrolling={scrolling} onReady={slide.ready} />}
+        style={bodyStyle} colors={c} lineHeight={lineHeight} scrolling={scrolling}
+        bottomPadding={fullscreen ? fullscreenBottom : 25} onReady={slide.ready} />}
       {fullscreen && <FullscreenProgress page={page} total={book.pageCount} colors={c} offset={fraction} />}
     </View>
     {!fullscreen && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderTopWidth: 1, borderColor: c.border }}>
@@ -410,10 +424,10 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
   </View>;
 }
 
-function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, last, next, fullscreen, setFraction }: {
+function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, last, next, fullscreen, bottomPadding, setFraction }: {
   target: Position; onMove: (p: Position) => void; save: (p: Position) => void;
   text: string; title: string; colors: Colors; last: boolean; next: () => void;
-  fullscreen: boolean; setFraction: (fraction: number) => void;
+  fullscreen: boolean; bottomPadding: number; setFraction: (fraction: number) => void;
   bodyStyle: { fontFamily?: string; lineHeight: number; fontSize: number; color: string };
 }) {
   const ref = useRef<ScrollView>(null);
@@ -451,7 +465,7 @@ function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, l
     ref.current?.scrollTo({ y: size.y, animated: false });
   };
   useLayoutEffect(() => { restore(); }, [key]);
-  return <ScrollView ref={ref} style={{ flex: 1, marginBottom: fullscreen ? 25 : 0 }}
+  return <ScrollView ref={ref} style={{ flex: 1, marginBottom: bottomPadding }}
     showsVerticalScrollIndicator={!fullscreen} scrollEventThrottle={80}
     onLayout={e => { bounds.current.viewport = e.nativeEvent.layout.height; restore(); }}
     onContentSizeChange={(_, height) => { bounds.current.content = height; restore(); }}

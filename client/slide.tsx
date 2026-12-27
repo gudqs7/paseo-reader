@@ -208,9 +208,9 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
   return { x, sheet, move, finish, interrupt, resize, ready, settling };
 }
 
-export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, onReady }: {
+export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, bottomPadding, onReady }: {
   sheet: Sheet; style: TextStyle; lineHeight: number; colors: Colors; scrolling: boolean;
-  onReady: (sheet: Sheet) => void;
+  bottomPadding: number; onReady: (sheet: Sheet) => void;
 }) {
   const { direction, content } = sheet;
   const [lastStart, setLastStart] = useState<number>();
@@ -225,7 +225,7 @@ export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, on
     pointerEvents="none" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
     style={{ position: "absolute", left: direction * sheet.width, width: sheet.width, top: 0, bottom: 0,
       transform: [{ translateX: sheet.x }], backgroundColor: c.surface0,
-      paddingTop: scrolling ? 12 : 10, paddingBottom: 25, paddingHorizontal: 16 }}>
+      paddingTop: scrolling ? 12 : 10, paddingBottom: bottomPadding, paddingHorizontal: 16 }}>
     <View style={{ width: "100%", maxWidth: 820, alignSelf: "center", overflow: "hidden",
       ...(scrolling ? { flex: 1 } : { height: clipHeight }) }}>
       {scrolling ? <Text style={style} onLayout={() => setLaidOut(true)}>{content.text}</Text> :

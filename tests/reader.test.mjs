@@ -1747,3 +1747,75 @@ test("daemon-only reconnect retries without online event and preserves the lates
   const saved = await handlers.get("library.page")({ id: book.id, page: 0 });
   assert.equal(saved.book.position.page, 3);
 });
+
+test("fullscreen bottom blank lines reserve room for a video window in page and scroll modes", async t => {
+  const { page, state, open, click, button } = await setup(t, "全屏留空", 390, 844, 8, true, {
+    init: mockNativeScreen, preferences: { mode: "page" },
+  });
+  await open();
+  await click("排版");
+  await expect(page.getByText("全屏底部留空", { exact: true })).toBeVisible();
+  await click("增加全屏底部留空");
+  await click("增加全屏底部留空");
+  await click("增加全屏底部留空");
+  await expect(page.getByText("3 行", { exact: true })).toBeVisible();
+  await expect.poll(async () => (await handlers.get("library.list")({})).preferences.fullscreenBottomLines).toBe(3);
+  await click("返回阅读");
+  assert.equal(await button("点击正文下一页").evaluate(el => parseFloat(getComputedStyle(el).paddingBottom)), 10);
+
+  await click("全屏");
+  await expect(page.getByTestId("reader-fullscreen")).toBeVisible();
+  const pageMetrics = await button("点击正文下一页").evaluate(root => {
+    const body = [...root.querySelectorAll("*")].find(node =>
+      getComputedStyle(node).position === "absolute" && node.firstChild?.nodeType === 3 &&
+      node.checkVisibility({ opacityProperty: true }));
+    if (!body) return null;
+    const rootBox = root.getBoundingClientRect();
+    const clip = body.parentElement.getBoundingClientRect();
+    return {
+      padding: parseFloat(getComputedStyle(root).paddingBottom),
+      gap: rootBox.bottom - clip.bottom,
+      stride: parseFloat(getComputedStyle(body).lineHeight),
+    };
+  });
+  assert.ok(pageMetrics);
+  assert.equal(pageMetrics.stride, 42);
+  assert.equal(pageMetrics.padding, 3 * pageMetrics.stride);
+  assert.ok(pageMetrics.gap >= 3 * pageMetrics.stride - 0.5);
+
+  const finger = await drag(page);
+  await finger.move(-130, 0);
+  const preview = page.getByTestId("preview-next");
+  await expect(preview).toBeInViewport();
+  const previewPadding = await preview.evaluate(el => parseFloat(getComputedStyle(el).paddingBottom));
+  assert.equal(previewPadding, 3 * pageMetrics.stride);
+  await finger.release(true);
+  await expect(preview).toHaveCount(0);
+
+  await doubleTap(page);
+  await expect(page.getByTestId("reader-fullscreen")).toHaveCount(0);
+  await click("排版");
+  await click("滚动");
+  await click("返回阅读");
+  await click("全屏");
+  const scrollMetrics = await page.getByTestId("reading-surface").evaluate(root => {
+    const scroller = [...root.querySelectorAll("*")].find(node => /auto|scroll/.test(getComputedStyle(node).overflowY));
+    if (!scroller) return null;
+    return {
+      margin: parseFloat(getComputedStyle(scroller).marginBottom),
+      gap: root.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom,
+    };
+  });
+  assert.ok(scrollMetrics);
+  assert.equal(scrollMetrics.margin, 3 * pageMetrics.stride);
+  assert.ok(scrollMetrics.gap >= 3 * pageMetrics.stride - 0.5);
+
+  await doubleTap(page);
+  await expect(page.getByTestId("reader-fullscreen")).toHaveCount(0);
+  await click("书架");
+  await open();
+  await click("排版");
+  await expect(page.getByText("3 行", { exact: true })).toBeVisible();
+  await click("返回阅读");
+  assert.equal(state.turns.length, 0);
+});
