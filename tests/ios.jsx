@@ -8,11 +8,23 @@ export const Platform = { OS: "ios" };
 // React replaces an Animated.Value with an unchanged static zero.
 export const Animated = {
   ...WebAnimated,
+  timing(value, config) {
+    // Sample the configured motion at a few display intervals. This checks
+    // the curve, not the actual refresh rate of a physical phone.
+    if (window.motionProfiles) window.motionProfiles.push({
+      native: config.useNativeDriver,
+      curves: [60, 90, 120].map(rate => {
+        const steps = Math.round(config.duration * rate / 1000);
+        return Array.from({ length: steps + 1 }, (_, index) => config.easing(index / steps));
+      }),
+    });
+    return WebAnimated.timing(value, config);
+  },
   View: forwardRef(function AnimatedView({ style, ...props }, ref) {
     const driver = useRef(null);
     if (window.retainNativeTranslation && props.testID === "page-track") {
       const x = style.transform[0].translateX;
-      if (x instanceof WebAnimated.Value) driver.current = x;
+      if (x && typeof x === "object") driver.current = x;
       else if (driver.current) style = { ...style, transform: [{ translateX: driver.current }] };
     }
     return <WebAnimated.View {...props} ref={ref} style={style} />;

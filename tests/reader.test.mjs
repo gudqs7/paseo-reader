@@ -257,23 +257,73 @@ test("release eases the page into place and slows rollback without changing fing
     await expect.poll(async () => (await track.boundingBox()).x).toBe(-distance);
     await track.evaluate(el => {
       window.releaseTime = null;
+      window.releaseFrames = [];
       window.addEventListener("touchend", () => {
         const start = performance.now();
         const sample = () => {
-          if (Math.abs(el.getBoundingClientRect().x) < 0.01) window.releaseTime = performance.now() - start;
+          const x = el.getBoundingClientRect().x;
+          const next = document.querySelector('[data-testid="preview-next"]')?.getBoundingClientRect();
+          if (next) window.releaseFrames.push({ time: performance.now() - start, x, other: next.left - next.width });
+          if (Math.abs(x) < 0.01) window.releaseTime = performance.now() - start;
           else requestAnimationFrame(sample);
         };
-        requestAnimationFrame(sample);
+        sample();
       }, { once: true });
     });
     await finger.release();
     await page.waitForFunction(() => window.releaseTime !== null, undefined, { timeout: 2500 });
     const elapsed = await page.evaluate(() => window.releaseTime);
     t.diagnostic(`${distance}px release to center: ${Math.round(elapsed)} ms`);
+    const frames = await page.evaluate(() => window.releaseFrames);
+    const points = frames.filter(frame => distance === 32 || frame.x < 0);
+    const speeds = points.slice(1).map((frame, i) =>
+      Math.abs(frame.x - points[i].x) / Math.max(1, frame.time - points[i].time));
+    const drift = Math.max(...points.map(frame => Math.abs(frame.x - frame.other)));
+    const peak = Math.max(...speeds);
+    t.diagnostic(`peak speed ${peak.toFixed(2)} px/ms, drift ${drift.toFixed(2)} px, positions ${points.map(f => Math.round(f.x))}`);
+    assert.ok(drift < 0.5, "both text layers should follow the same animation");
+    assert.ok(points.length >= 4);
+    for (const [i, frame] of points.slice(1).entries()) {
+      const step = frame.x - points[i].x;
+      assert.ok(distance === 32 ? step >= -0.1 : step <= 0.1, "release must not reverse direction");
+    }
     assert.ok(elapsed >= (distance === 32 ? 90 : 170));
     await expect(page.getByTestId("preview-next")).toHaveCount(0);
     assert.equal(state.turns.length, distance === 32 ? 0 : 1);
   }
+});
+
+test("one native clock per release, with bounded motion for a flick, pause and rollback", async t => {
+  const { page, open, click, state } = await setup(t, "松手速度", 390, 844, 8, true, {
+    init: () => { window.motionProfiles = []; },
+    preferences: { mode: "page" },
+  });
+  await open();
+  await click("全屏");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(20);
+  for (const [i, dx] of [-145, -125, 32, 150].entries()) {
+    const finger = await drag(page);
+    await finger.move(dx / 2);
+    await finger.move(dx);
+    await expect.poll(async () => (await page.getByTestId("page-track").boundingBox()).x).toBe(dx);
+    if (i === 1) await page.waitForTimeout(115);
+    await finger.release();
+    await expect.poll(() => page.evaluate(() => window.motionProfiles.length)).toBe(i + 1);
+    await expect(page.locator('[data-testid^="preview-"]')).toHaveCount(0);
+  }
+  const profiles = await page.evaluate(() => window.motionProfiles);
+  for (const { native, curves } of profiles) {
+    assert.equal(native, true);
+    for (const values of curves) {
+      const steps = values.slice(1).map((value, i) => value - values[i]);
+      assert.equal(values[0], 0);
+      assert.ok(Math.abs(1 - values.at(-1)) < 0.00001);
+      assert.ok(Math.min(...steps) >= 0, "motion must be monotonic");
+      assert.ok(Math.max(...steps) * steps.length <= 1.51, "large step at release");
+      assert.ok(steps.at(-1) * steps.length < 0.45, "motion should come to rest smoothly");
+    }
+  }
+  assert.equal(state.turns.length, 3);
 });
 
 test("fullscreen release never uncovers a blank or stale page, including chapter transitions", async t => {

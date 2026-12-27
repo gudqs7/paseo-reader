@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { Animated, Easing, PixelRatio, Platform, Text, View, type TextStyle } from "react-native";
+import { Animated, PixelRatio, Platform, Text, View, type TextStyle } from "react-native";
 import type { Position } from "../shared/library";
 import { MeasuredText } from "./lines";
 import type { Colors } from "./ui";
@@ -16,40 +16,51 @@ type Sheet = {
   content: Neighbor;
   source: string;
   width: number;
-  x: Animated.Value;
+  x: Animated.AnimatedInterpolation<number>;
+  origin: number;
 };
 type Drag = {
   sheet: Sheet;
   ready: boolean;
   committing: boolean;
+  sample: { time: number; dx: number; velocity: number };
   onReady?: () => void;
 };
 
+// Hermite interpolation matches the finger's release velocity and arrives
+// at rest. Bound the initial slope so a flick cannot skip most of the page
+// in the first few frames, or carry a cancelled drag past its endpoint.
+function releaseCurve(travel: number, velocity: number, duration: number) {
+  const slope = travel === 0 ? 0 : Math.max(0, Math.min(1.35, velocity * duration / travel));
+  return (t: number) => t * (slope + t * (3 - 2 * slope + t * (slope - 2)));
+}
+
 export function usePageSlide(position: Position, neighbor: (direction: Direction) => Neighbor | undefined) {
   const key = `${position.page}:${position.offset}:${position.charOffset}`;
-  // Never detach the live text from its Animated.Value. On native, swapping
-  // the driver for a numeric zero can leave the text a full viewport away.
-  const [x] = useState(() => new Animated.Value(0));
+  // Both layers read one native animation clock. Keep the live transform
+  // connected for the entire session, even while hiding it under a preview.
+  const [{ motion, home, x }] = useState(() => {
+    const motion = new Animated.Value(0);
+    const home = new Animated.Value(0);
+    return { motion, home, x: Animated.subtract<number>(motion, home) };
+  });
+  const origin = useRef(0);
   const [sheet, setSheet] = useState<Sheet>();
   const active = useRef<Drag | undefined>(undefined);
   const width = useRef(0);
   const held = useRef(0);
   const settling = useRef(false);
   const reset = () => {
-    const drag = active.current;
     active.current = undefined;
     settling.current = false;
     held.current = 0;
-    drag?.sheet.x.stopAnimation();
-    x.setValue(0);
+    motion.setValue(origin.current);
     setSheet(undefined);
   };
   useLayoutEffect(() => () => {
-    const drag = active.current;
     active.current = undefined;
-    drag?.sheet.x.stopAnimation();
-    x.stopAnimation();
-  }, [x]);
+    motion.stopAnimation();
+  }, [motion]);
 
   // Keep the incoming layer stationary while explicitly recentering the
   // live text underneath it. Only remove the cover after a paint.
@@ -65,17 +76,19 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     active.current = undefined;
     settling.current = false;
     held.current = 0;
-    x.setValue(0);
+    // Move only the live page's origin. The preview still uses the frozen
+    // origin from the start of this swipe and remains exactly centered.
+    origin.current = sheet.origin - sheet.direction * sheet.width;
+    home.setValue(origin.current);
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => setSheet(old => old === sheet ? undefined : old));
     });
     return () => cancelAnimationFrame(frame);
-  }, [sheet, landed, x]);
+  }, [sheet, landed, home]);
 
   const translate = (layer: Sheet, dx: number) => {
     const offset = PixelRatio.roundToNearestPixel(Math.max(-layer.width, Math.min(dx, layer.width)));
-    x.setValue(offset);
-    layer.x.setValue(offset);
+    motion.setValue(layer.origin + offset);
   };
   const ready = (layer: Sheet) => {
     const drag = active.current;
@@ -91,7 +104,16 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     const current = active.current;
     const direction: Direction = dx < 0 ? 1 : -1;
     if (!dx || current?.sheet.direction === direction) {
-      if (current?.ready) translate(current.sheet, dx);
+      if (current && dx !== current.sample.dx) {
+        const sample = current.sample;
+        const now = Date.now();
+        const dt = now - sample.time;
+        const speed = dt > 0 && dt <= 100 ? (dx - sample.dx) / dt : 0;
+        sample.velocity = dt > 100 ? 0 : 0.65 * speed + 0.35 * sample.velocity;
+        sample.time = now;
+        sample.dx = dx;
+        if (current.ready) translate(current.sheet, dx);
+      }
       return;
     }
     const content = neighbor(direction);
@@ -99,9 +121,12 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
       if (current) { reset(); held.current = dx; }
       return;
     }
-    if (current) x.setValue(0);
-    const layer = { direction, content, source: key, width: width.current, x: new Animated.Value(0) };
-    active.current = { sheet: layer, ready: false, committing: false };
+    if (current) motion.setValue(origin.current);
+    const layer: Sheet = {
+      direction, content, source: key, width: width.current, origin: origin.current,
+      x: Animated.subtract<number>(motion, new Animated.Value(origin.current)),
+    };
+    active.current = { sheet: layer, ready: false, committing: false, sample: { time: Date.now(), dx, velocity: 0 } };
     setSheet(layer);
   };
   // A slow prefetch may finish while the finger is stationary.
@@ -113,18 +138,19 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     if (settling.current) return;
     const drag = active.current;
     if (!drag) { held.current = 0; turn?.(); return; }
-    if (!turn && !drag.ready) { reset(); return; }
+    if (!turn && (!drag.ready || Math.abs(held.current) < 1)) { reset(); return; }
     settling.current = true;
     const { sheet: layer } = drag;
     const end = turn ? -layer.direction * layer.width : 0;
-    const remaining = Math.min(1, Math.abs(end - held.current) / layer.width);
+    const travel = end - held.current;
+    const remaining = Math.min(1, Math.abs(travel) / layer.width);
     const duration = Math.round(turn ? 105 + 145 * remaining : 115 + 90 * remaining);
     const run = () => {
-      const timing = (value: Animated.Value) => Animated.timing(value, {
-        toValue: end, duration,
-        easing: Easing.out(Easing.cubic), useNativeDriver: Platform.OS !== "web",
-      });
-      Animated.parallel([timing(x), timing(layer.x)]).start(({ finished }) => {
+      const velocity = drag.sample.velocity * Math.max(0, 1 - (Date.now() - drag.sample.time) / 80);
+      Animated.timing(motion, {
+        toValue: layer.origin + end, duration,
+        easing: releaseCurve(travel, velocity, duration), useNativeDriver: Platform.OS !== "web",
+      }).start(({ finished }) => {
         if (active.current !== drag) return;
         if (!finished || !turn) { reset(); return; }
         // The native driver reports completion before copying its final
@@ -162,6 +188,7 @@ export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, on
   }, [sheet, laidOut, start, onReady]);
   const clipHeight = content.rows * lineHeight;
   return <Animated.View testID={direction === 1 ? "preview-next" : "preview-previous"}
+    shouldRasterizeIOS renderToHardwareTextureAndroid
     pointerEvents="none" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
     style={{ position: "absolute", left: direction * sheet.width, width: sheet.width, top: 0, bottom: 0,
       transform: [{ translateX: sheet.x }], backgroundColor: c.surface0,

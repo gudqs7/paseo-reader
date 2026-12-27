@@ -364,7 +364,8 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
   return <View ref={pane} tabIndex={!scrolling && Platform.OS === "web" ? -1 : undefined} style={{ flex: 1, minHeight: 0 }}>
     <View ref={surface} testID="reading-surface" style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
       onLayout={event => slide.resize(event.nativeEvent.layout.width)} {...gestures.handlers}>
-      <Animated.View testID="page-track" style={{ flex: 1, minHeight: 0, transform: [{ translateX: slide.x }] }}>
+      <Animated.View testID="page-track" shouldRasterizeIOS={!!slide.sheet} renderToHardwareTextureAndroid={!!slide.sheet}
+        style={{ flex: 1, minHeight: 0, transform: [{ translateX: slide.x }] }}>
         {scrolling ? <ScrollBody key={`${page}:${target.offset}:${target.charOffset}`} target={target}
           onMove={position => { onActivity(); remember(position); }} save={saveScroll}
           title={title} text={text} colors={c} bodyStyle={bodyStyle} last={last} next={next} fullscreen={fullscreen} setFraction={setScrollFraction} />
