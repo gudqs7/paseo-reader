@@ -78,6 +78,7 @@ async function setup(t, title, width = 360, height = 660, length = 80, ios = fal
   const state = { offline: false, fail: null, turns: [], calls: [] };
   await page.exposeFunction("callServer", async (name, input) => {
     state.calls.push(name);
+    await state.delay?.(name, input);
     if (state.offline || state.fail?.(name, input)) throw new Error("主机断开");
     if (name === "library.position") state.turns.push(input);
     return handlers.get(name)(input);
@@ -99,9 +100,108 @@ async function setup(t, title, width = 360, height = 660, length = 80, ios = fal
   return { page, state, book, button, click, open, start };
 }
 
+test("a slow chapter turn keeps the last screen visible until its replacement is ready", async t => {
+  const { page, state, button, click, open } = await setup(t, "平稳翻页", 390, 844, 80, true);
+  const blocked = Promise.withResolvers();
+  t.after(() => blocked.resolve());
+  let requests = 0;
+  state.delay = (name, input) => {
+    if (name === "library.page" && input.page === 1) {
+      requests++;
+      return blocked.promise;
+    }
+  };
+  await open();
+  await click("排版");
+  await click("翻页");
+  await click("返回阅读");
+  await expect(button("下一页")).toBeEnabled();
+  const body = button("点击正文下一页");
+  // Sample every animation frame and check the clipping window, not just
+  // whether an invisible text node is present somewhere in the document.
+  await body.evaluate(root => {
+    const result = window.framesSeen = { frames: 0, blank: 0, loading: 0, status: 0, replaced: 0 };
+    function sample() {
+      result.frames++;
+      if (!root.isConnected) result.replaced++;
+      if (document.body.innerText.includes("正在打开正文")) result.loading++;
+      if (document.body.innerText.includes("待同步")) result.status++;
+      const visible = [...root.querySelectorAll("*")].some(el => {
+        if (el.childElementCount || !/行1 测试中文|短章正文2/.test(el.textContent)) return false;
+        const rect = el.getBoundingClientRect();
+        const clip = el.parentElement.getBoundingClientRect();
+        return el.checkVisibility({ opacityProperty: true }) &&
+          Math.min(rect.bottom, clip.bottom) - Math.max(rect.top, clip.top) >= 40;
+      });
+      if (!visible) result.blank++;
+      window.sample = requestAnimationFrame(sample);
+    }
+    sample();
+  });
+  const firstText = page.getByText("行1 测试中文", { exact: false });
+  const view = () => firstText.evaluate(el => {
+    const text = el.getBoundingClientRect();
+    const clip = el.parentElement.getBoundingClientRect();
+    return { top: text.top, end: text.bottom <= clip.bottom + 0.5 };
+  });
+  for (let n = 0; n < 10 && !(await view()).end; n++) await body.click();
+  const finalScreen = await view();
+  assert.ok(finalScreen.end);
+  const saved = state.turns.length;
+  const prefetched = requests;
+  await click("下一页");
+  await body.click();
+  await body.click();
+  await page.waitForTimeout(240);
+  assert.equal(state.turns.length, saved);
+  assert.deepEqual(await view(), finalScreen);
+  blocked.resolve();
+  await expect(page.getByText("短章正文2", { exact: true })).toBeVisible();
+  await expect.poll(() => state.turns.length).toBe(saved + 1);
+  await click("上一页");
+  await expect.poll(view).toEqual(finalScreen);
+  const frames = await page.evaluate(() => {
+    cancelAnimationFrame(window.sample);
+    return window.framesSeen;
+  });
+  t.diagnostic(JSON.stringify(frames));
+  assert.ok(frames.frames > 5);
+  assert.equal(frames.blank + frames.loading + frames.status + frames.replaced, 0);
+  assert.equal(prefetched, 1);
+  assert.equal(requests, 1);
+});
+
+test("a delayed turn cancelled by opening the directory cannot save or replace the active page", async t => {
+  const { page, button, click, open, state } = await setup(t, "中断翻页");
+  const blocked = Promise.withResolvers();
+  t.after(() => blocked.resolve());
+  state.delay = (name, input) => name === "library.page" && input.page === 2 ? blocked.promise : undefined;
+  await open();
+  await click("排版");
+  await click("翻页");
+  await click("返回阅读");
+  await click("目录");
+  await click("跳转章节 第2章 示例");
+  await expect(button("下一页")).toBeEnabled();
+  await expect.poll(() => state.turns.length).toBe(1);
+  await click("下一页");
+  await expect(page.getByText("正在加载…")).toBeVisible();
+  await expect(page.getByText("短章正文2", { exact: true })).toBeVisible();
+  await click("目录");
+  await expect(button("跳转章节 第2章 示例")).toHaveAttribute("aria-selected", "true");
+  blocked.resolve();
+  await click("目录");
+  await expect(page.getByText("短章正文2", { exact: true })).toBeVisible();
+  assert.equal(state.turns.length, 1);
+  await click("下一页");
+  await expect(page.getByText("短章正文3", { exact: true })).toBeVisible();
+  await expect.poll(() => state.turns.length).toBe(2);
+  assert.deepEqual(state.turns.map(turn => turn.position.page), [1, 2]);
+});
+
 test("iOS-like runtime without DOM events, browser storage or findLast", async t => {
   const { page, state, button, click, open } = await setup(t, "手机", 390, 844, 80, true);
-  await click("缓存 TXT（仅本次会话）");
+  await button("阅读 手机").locator("..").getByRole("button", { name: "缓存 TXT（仅本次会话）" }).click();
   await expect(button("移除本机缓存")).toBeVisible();
   await open();
   await click("排版");

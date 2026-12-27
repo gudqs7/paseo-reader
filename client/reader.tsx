@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -18,6 +18,18 @@ const themes = {
 };
 
 type Target = Position & { save?: boolean };
+
+// Brief network activity shouldn't change the header on every tap.
+function useDelayedFlag(active: boolean) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!active) { setVisible(false); return; }
+    const timer = setTimeout(() => setVisible(true), 500);
+    return () => clearTimeout(timer);
+  }, [active]);
+  return active && visible;
+}
+
 type ReaderProps = {
   book: Book; host: string; queue: ProgressQueue; cached: boolean;
   initialPreferences: Preferences; colors: Colors; onExit: () => void;
@@ -35,11 +47,25 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
   const c = prefs.theme === "system" ? colors : { ...colors, ...themes[prefs.theme] };
   const entry = queue.entry(book.id);
   const page = target.page;
+  const pageQuery = useCallback((number: number) => ({
+    queryKey: ["novel-page", host, book.id, number, cached],
+    queryFn: () => cached ? cachedPage(host, book.id, number) : getPage({ id: book.id, page: number }),
+    networkMode: "always" as const, staleTime: Infinity, gcTime: 60_000, retry: false,
+  }), [host, book.id, cached, getPage]);
   const data = useQuery({
-    queryKey: ["novel-page", host, book.id, page, cached],
-    queryFn: () => cached ? cachedPage(host, book.id, page) : getPage({ id: book.id, page }),
-    networkMode: "always", staleTime: Infinity, retry: false,
+    ...pageQuery(page),
+    placeholderData: previous => previous,
   });
+  const waiting = data.isPlaceholderData;
+  const pendingStatus = useDelayedFlag(!!entry?.pending);
+  const loadingStatus = useDelayedFlag(waiting);
+  useEffect(() => {
+    if (data.data?.page !== page || waiting) return;
+    // Only warm immediate neighbours. Speculative reads never change position.
+    for (const adjacent of [page + 1, page - 1]) {
+      if (adjacent >= 0 && adjacent < book.pageCount) void client.prefetchQuery(pageQuery(adjacent));
+    }
+  }, [client, pageQuery, page, data.data?.page, waiting, book.pageCount]);
   const updatePrefs = (next: Preferences) => {
     setPrefs(next);
     setPrefsError(undefined);
@@ -52,24 +78,30 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
     });
   };
   const go = (page: number, offset: number) => {
+    if (waiting) return;
     setPanel(null);
     setTarget({ page, offset, save: true });
   };
   const lastShown = useRef(book.position);
+  const displayed = useRef<Position>(book.position);
   const toggle = (name: "toc" | "settings") => {
-    if (!target.save) setTarget(lastShown.current);
+    // Opening a panel cancels a still-pending turn. A late response may warm
+    // the cache but must not move the reader or save a different chapter.
+    if (waiting || !target.save) setTarget(lastShown.current);
     setPanel(panel === name ? null : name);
   };
   // Commit only after the requested text is available, but before a fast
   // close or host switch can discard the turn while layout is measuring it.
   useLayoutEffect(() => {
-    if (!data.data || !target.save) return;
+    if (waiting || data.data?.page !== target.page) return;
+    displayed.current = target;
+    if (!target.save) return;
     const position = { page: target.page, offset: target.offset };
     lastShown.current = position;
     queue.turn(book, position);
     setTarget(position);
-  }, [data.data, target, book, queue]);
-  const status = entry?.conflict ? "选择进度" : entry?.pending
+  }, [data.data, waiting, target, book, queue]);
+  const status = entry?.conflict ? "选择进度" : loadingStatus ? "正在加载…" : pendingStatus
     ? queue.volatile ? "待同步 · 仅本次会话" : "进度待同步"
     : cached ? "已缓存" : "在线阅读";
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
@@ -120,7 +152,7 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
     </ScrollView> : data.data ? panel === "toc"
       ? <ChapterDirectory chapters={data.data.chapters} page={page} colors={c}
         onSelect={next => { if (next === page && lastShown.current.offset === 0) setPanel(null); else go(next, 0); }} />
-      : <Page key={page} book={book} colors={c} prefs={prefs} target={target} title={data.data.title}
+      : <Page book={book} colors={c} prefs={prefs} target={waiting ? displayed.current : target} title={data.data.title}
           onScroll={position => { lastShown.current = position; }}
           saveScroll={position => queue.turn(book, position)}
           text={book.format === "EPUB" && data.data.text.startsWith(data.data.title + "\n")
@@ -137,7 +169,7 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
 // Server pages are immutable text blocks. Render the entire block at its true
 // width so line wrapping is identical on both sides of every screen boundary.
 // A non-scrollable window exposes an integral number of lines at a time.
-function Page({ book, colors: c, prefs, target, title, text, go, onScroll, saveScroll }: {
+function Page({ book, colors: c, prefs, target: requested, title: heading, text: body, go, onScroll, saveScroll }: {
   book: Book; colors: Colors; prefs: Preferences; target: Target; title: string; text: string;
   go: (page: number, offset: number) => void;
   onScroll: (position: Position) => void; saveScroll: (position: Position) => void;
@@ -147,7 +179,19 @@ function Page({ book, colors: c, prefs, target, title, text, go, onScroll, saveS
   const bodyStyle = { fontSize: prefs.fontSize, lineHeight, fontFamily, includeFontPadding: false, color: c.foreground };
   const scrolling = prefs.mode === "scroll";
   const [height, setHeight] = useState(0);
-  const [lines, setLines] = useState(0);
+  // Keep the old text in place while the new block wraps at the actual
+  // viewport width. The measured node becomes the visible node in one commit,
+  // including when turning backwards to the last screen of a long chapter.
+  const incoming = { target: requested, title: heading, text: body };
+  const visible = useRef(incoming);
+  const [layout, setLayout] = useState({ page: requested.page, lines: 0 });
+  const switching = !scrolling && layout.page !== requested.page;
+  const shown = switching ? visible.current : incoming;
+  const { target, title, text } = shown;
+  useLayoutEffect(() => {
+    if (!switching) visible.current = incoming;
+  });
+  const lines = layout.lines;
   const capacity = Math.max(1, Math.floor(height / lineHeight));
   const count = Math.max(1, Math.ceil(lines / capacity));
   const screen = Math.min(count - 1, Math.floor(Math.round(target.offset * lines) / capacity));
@@ -157,18 +201,18 @@ function Page({ book, colors: c, prefs, target, title, text, go, onScroll, saveS
   const first = page === 0 && (scrolling || screen === 0);
   const last = page === book.pageCount - 1 && (scrolling || screen === count - 1);
   const next = () => {
-    if (!ready || last) return;
+    if (!ready || last || switching) return;
     if (!scrolling && screen + 1 < count) go(page, (start + capacity) / lines);
     else go(page + 1, 0);
   };
   const previous = () => {
-    if (!ready || first) return;
+    if (!ready || first || switching) return;
     if (!scrolling && screen > 0) go(page, (start - capacity) / lines);
     else go(page - 1, scrolling ? 0 : 1);
   };
   const progress = last ? 100 : Math.floor(100 * (page + start / Math.max(lines, 1)) / book.pageCount);
   return <View style={{ flex: 1, minHeight: 0 }}>
-    {scrolling ? <ScrollBody key={target.offset} target={target} onMove={onScroll} save={saveScroll}>
+    {scrolling ? <ScrollBody key={`${page}:${target.offset}`} target={target} onMove={onScroll} save={saveScroll}>
       <View style={{ paddingHorizontal: 16, paddingVertical: 12, maxWidth: 852, width: "100%", alignSelf: "center", gap: 12 }}>
         <Text style={{ color: c.foreground, fontSize: prefs.fontSize + 3, fontWeight: "600", fontFamily }}>{title}</Text>
         <Text selectable style={bodyStyle}>{text}</Text>
@@ -180,8 +224,20 @@ function Page({ book, colors: c, prefs, target, title, text, go, onScroll, saveS
         <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{title}</Text>
         <View onLayout={event => setHeight(event.nativeEvent.layout.height)} style={{ flex: 1, minHeight: 0 }}>
           <View style={{ height: capacity * lineHeight, overflow: "hidden", opacity: ready ? 1 : 0 }}>
-            <Text allowFontScaling={false} onLayout={event => setLines(Math.round(event.nativeEvent.layout.height / lineHeight))}
-              style={{ ...bodyStyle, position: "absolute", left: 0, right: 0, top: -start * lineHeight }}>{text}</Text>
+            {(switching ? [shown, incoming] : [shown]).map(block => {
+              const number = block.target.page;
+              const hidden = number !== page;
+              return <Text key={number} allowFontScaling={false} suppressHighlighting
+                accessibilityElementsHidden={hidden} importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
+                aria-hidden={hidden}
+                onLayout={number === requested.page ? event => {
+                  const measuredLines = Math.round(event.nativeEvent.layout.height / lineHeight);
+                  if (measuredLines > 0) setLayout(old => old.page === number && old.lines === measuredLines
+                    ? old : { page: number, lines: measuredLines });
+                } : undefined}
+                style={{ ...bodyStyle, position: "absolute", left: 0, right: 0, top: 0,
+                  opacity: hidden ? 0 : 1, transform: [{ translateY: hidden ? 0 : -start * lineHeight }] }}>{block.text}</Text>;
+            })}
           </View>
           {height > 0 && !ready && lines > 0 && <Text style={{ color: c.foregroundMuted }}>请增大窗口高度或缩小字号。</Text>}
         </View>
