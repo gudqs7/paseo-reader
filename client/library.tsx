@@ -29,11 +29,37 @@ function Library({ theme, host, layout, queue }: PluginHostProps & { queue: Prog
   }, [host.id, library.data]);
   const [transfer, setTransfer] = useState<{ id: string; label: string }>();
   const [reading, setReading] = useState<Book | null>(null);
+  const [opening, setOpening] = useState<Book | null>(null);
   const [importing, setImporting] = useState(false);
   const [query, setQuery] = useState("");
   const [notice, setNotice] = useState("");
   const spacing = layout.compact ? 16 : 32;
   const cached = new Map((offline.data ?? []).map(book => [book.id, book]));
+  // Another device can turn pages while this shelf stays mounted. Refresh
+  // the position before opening, even if the text itself is cached locally.
+  const refresh = library.refetch;
+  const unavailable = library.isPaused || !!library.error;
+  const openingCached = !!opening && cached.has(opening.id);
+  useEffect(() => {
+    if (!opening) return;
+    let finished = false;
+    const show = (books?: Book[]) => {
+      if (finished) return;
+      finished = true;
+      const current = queue.current(books?.find(b => b.id === opening.id) ?? opening);
+      if (openingCached && current.lastReadAt > 0) queue.remember(current);
+      setReading(current);
+      setOpening(null);
+    };
+    if (unavailable || queue.entry(opening.id)?.pending) {
+      show();
+      return;
+    }
+    // Bound the wait if the daemon stops responding without disconnecting.
+    const timer = setTimeout(show, 800);
+    void refresh({ cancelRefetch: false }).then(result => show(result.data?.books), () => show());
+    return () => { finished = true; clearTimeout(timer); };
+  }, [opening, openingCached, refresh, queue, unavailable]);
   async function toggleCache(book: Book) {
     const id = book.id;
     setNotice("");
@@ -62,7 +88,7 @@ function Library({ theme, host, layout, queue }: PluginHostProps & { queue: Prog
   return <ScrollView style={{ flex: 1, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: spacing, width: "100%", maxWidth: 1000, alignSelf: "center", gap: 22 }}>
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 16 }}>
       <View style={{ gap: 6, flex: 1 }}><Text style={{ color: c.foreground, fontSize: 27, fontWeight: "600" }}>书架</Text><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{books.length} 本小说 · 本地阅读</Text></View>
-      <Button colors={c} primary onPress={() => { setNotice(""); setImporting(true); }}>导入小说</Button>
+      <Button colors={c} primary disabled={!!opening} onPress={() => { setNotice(""); setImporting(true); }}>导入小说</Button>
     </View>
     <ErrorMessage error={offline.error} colors={c} />
     {library.error && cached.size > 0
@@ -71,7 +97,7 @@ function Library({ theme, host, layout, queue }: PluginHostProps & { queue: Prog
     {library.error && <Button colors={c} onPress={() => { void library.refetch(); }}>重新加载书架</Button>}
     {!!notice && <Text accessibilityLiveRegion="polite" style={{ color: c.foregroundMuted, fontSize: 14 }}>{notice}</Text>}
     {library.isPending && <Text style={{ color: c.foregroundMuted }}>{library.isPaused ? "离线中，仅显示已缓存的书籍" : "正在连接主机…"}</Text>}
-    {latest && !query && <Pressable accessibilityRole="button" accessibilityLabel={`继续阅读 ${latest.title}`} onPress={() => setReading(latest)}
+    {latest && !query && <Pressable accessibilityRole="button" accessibilityLabel={`继续阅读 ${latest.title}`} onPress={() => setOpening(latest)}
       style={({ pressed }) => ({ flexDirection: "row", gap: 18, padding: 22, borderRadius: 8, backgroundColor: pressed ? c.surface2 : c.surface1, borderLeftWidth: 4, borderLeftColor: c.accent })}>
       <View style={{ flex: 1, gap: 9 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>接着上次读</Text>
         <Text style={{ color: c.foreground, fontSize: 22, fontFamily: Platform.OS === "android" ? "serif" : "Songti SC" }}>{latest.title}</Text>
@@ -85,7 +111,7 @@ function Library({ theme, host, layout, queue }: PluginHostProps & { queue: Prog
       <Button colors={c} onPress={() => setImporting(true)}>选择第一本小说</Button>
     </View>}
     {query && visible.length === 0 && <Text style={{ color: c.foregroundMuted }}>没有匹配的小说，试试其他书名或作者。</Text>}
-    {visible.map(book => <View key={book.id}><Pressable accessibilityRole="button" accessibilityLabel={`阅读 ${book.title}`} onPress={() => setReading(book)}
+    {visible.map(book => <View key={book.id}><Pressable accessibilityRole="button" accessibilityLabel={`阅读 ${book.title}`} onPress={() => setOpening(book)}
       style={({ pressed }) => ({ flexDirection: "row", gap: 18, paddingVertical: 19, paddingHorizontal: 12, borderBottomWidth: 1, borderColor: c.border, backgroundColor: pressed ? c.surface1 : c.surface0 })}>
       <View style={{ width: 44, minHeight: 62, borderLeftWidth: 3, borderLeftColor: c.accent, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center", borderRadius: 3 }}><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{book.format}</Text></View>
       <View style={{ flex: 1, gap: 7 }}><Text style={{ color: c.foreground, fontSize: 18, fontWeight: "500" }}>{book.title}</Text>

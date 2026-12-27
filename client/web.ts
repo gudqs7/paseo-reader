@@ -24,6 +24,37 @@ export function browserStorage() {
   try { return globalThis.localStorage; } catch { return undefined; }
 }
 
+// Locate actual wraps rather than estimating the number of characters per
+// line. The search is done once per block/width, never on each screen turn.
+export function browserLineStarts(view: unknown, lineHeight: number, previousSize?: string) {
+  if (Platform.OS !== "web") return;
+  const element = view as HTMLElement | null;
+  const node = element?.firstChild;
+  if (!element?.ownerDocument?.createRange || node?.nodeType !== 3 || !node.textContent) return;
+  const range = element.ownerDocument.createRange();
+  const { top, width, height } = element.getBoundingClientRect();
+  const size = `${width}:${height}:${lineHeight}`;
+  if (!height || previousSize === size) return;
+  const length = node.textContent.length;
+  const starts = [0];
+  const count = Math.round(height / lineHeight);
+  for (let line = 1; line < count; line++) {
+    let low = starts[line - 1] + 1;
+    let high = length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      range.setStart(node, mid);
+      range.setEnd(node, mid + 1);
+      const rect = range.getBoundingClientRect();
+      if ((rect.top + rect.bottom) / 2 < top + line * lineHeight) low = mid + 1;
+      else high = mid;
+    }
+    if (low >= length) break;
+    starts.push(low);
+  }
+  return { size, starts };
+}
+
 // Listen on the reading pane itself. Chat inputs, other panels and the
 // directory must keep their own keyboard and wheel behaviour.
 export function bindPageTurns(view: unknown, turn: (direction: -1 | 1) => void) {

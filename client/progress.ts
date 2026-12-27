@@ -96,6 +96,13 @@ export function createProgressQueue(host: string, send: Send) {
     flush();
   }
 
+  // Cache an already acknowledged host position without creating a turn.
+  function remember(book: Book) {
+    const entry = entries.get(book.id);
+    if (entry?.pending || (entry && entry.book.lastReadAt >= book.lastReadAt)) return;
+    update({ book, time: book.lastReadAt });
+  }
+
   function resolve(id: string, keepLocal: boolean) {
     const entry = entries.get(id);
     if (!entry?.conflict) return;
@@ -134,7 +141,7 @@ export function createProgressQueue(host: string, send: Send) {
   }
 
   return {
-    subscribe, snapshot, current, readTime, start, stop, turn, resolve,
+    subscribe, snapshot, current, readTime, start, stop, turn, remember, resolve,
     entry: (id: string) => entries.get(id),
     get volatile() { return volatile; },
   };

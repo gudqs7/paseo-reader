@@ -6,7 +6,12 @@ export const UPLOAD_CHUNK_BYTES = 192 * 1024;
 export const encodingSchema = z.enum(["auto", "utf-8", "gb18030", "utf-16le", "utf-16be"]).default("auto");
 export type Encoding = z.infer<typeof encodingSchema>;
 export const bookId = z.string().regex(/^[a-f0-9]{24}$/);
-export const positionSchema = z.object({ page: z.number().int().min(0), offset: z.number().min(0).max(1) });
+export const positionSchema = z.object({
+  page: z.number().int().min(0),
+  offset: z.number().min(0).max(1),
+  // UTF-16 index in the displayed text block. Older records only have offset.
+  charOffset: z.number().int().nonnegative().optional(),
+});
 export const preferencesSchema = z.object({
   fontSize: z.number().int().min(16).max(32).default(22),
   lineHeight: z.number().min(1.4).max(2.4).default(1.9),

@@ -39,20 +39,7 @@ before(async () => {
           ${source.replaceAll('from "react-native"', 'from "mock-native"')}
         ` };
       });
-      builder.onResolve({ filter: /^mock-native$/ }, () => ({ path: "ios", namespace: "native" }));
-      builder.onLoad({ filter: /.*/, namespace: "native" }, () => ({
-        resolveDir: process.cwd(),
-        contents: `
-          export * from "react-native-web";
-          export const Platform = { OS: "ios" };
-          export const AppState = {
-            addEventListener(name, callback) {
-              window.resumeReader = () => callback("active");
-              return { remove() { delete window.resumeReader; } };
-            }
-          };
-        `,
-      }));
+      builder.onResolve({ filter: /^mock-native$/ }, () => ({ path: join(process.cwd(), "tests", "ios.jsx") }));
     },
   }] })).outputFiles[0].text;
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
@@ -63,14 +50,14 @@ after(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-async function setup(t, title, width = 360, height = 660, length = 80, ios = false) {
+async function setup(t, title, width = 360, height = 660, length = 80, ios = false, sample = {}) {
   const path = join(directory, title + ".txt");
   const chapters = Array.from({ length }, (_, index) =>
-    `第${index + 1}章 示例\n` + (index === 0 ? Array.from({ length: 42 }, (_, line) =>
+    `第${index + 1}章 示例\n` + (index === 0 ? sample.text ?? Array.from({ length: 42 }, (_, line) =>
       `行${line + 1} 测试中文阅读。🌿`).join("\n") : "短章正文" + (index + 1)));
   await writeFile(path, chapters.join("\n") + "\n" + title);
   const { book } = await handlers.get("library.import")({ path });
-  await handlers.get("library.preferences")({});
+  await handlers.get("library.preferences")(sample.preferences ?? {});
   const page = await browser.newPage({ viewport: { width, height } });
   const errors = [];
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
@@ -99,6 +86,180 @@ async function setup(t, title, width = 360, height = 660, length = 80, ios = fal
   await expect(button("阅读 " + title)).toBeVisible();
   return { page, state, book, button, click, open, start };
 }
+
+// Inspect actual visible text, independently of the positions sent over RPC.
+async function visibleText(page) {
+  return page.getByRole("button", { name: /点击正文下一页|全书完/ }).evaluate(root => {
+    const body = [...root.querySelectorAll("*")].find(node =>
+      getComputedStyle(node).position === "absolute" && node.firstChild?.nodeType === 3 &&
+      node.checkVisibility({ opacityProperty: true }));
+    if (!body) return "";
+    const clip = body.parentElement.getBoundingClientRect();
+    const node = body.firstChild;
+    const range = document.createRange();
+    let visible = "";
+    for (let i = 0; i < node.length; i++) {
+      range.setStart(node, i);
+      range.setEnd(node, i + 1);
+      const rect = range.getBoundingClientRect();
+      const center = (rect.top + rect.bottom) / 2;
+      if (center > clip.bottom) break;
+      if (center >= clip.top && rect.width > 0) visible += node.data[i];
+    }
+    return visible;
+  });
+}
+
+test("two devices with different widths and type sizes resume at the same first character", async t => {
+  const text = Array.from({ length: 150 }, (_, i) => `山路${String(i).padStart(3, "0")}处有一棵🌿树。`).join("");
+  const narrow = await setup(t, "跨端", 340, 610, 3, false, { text, preferences: { mode: "page" } });
+  await narrow.open();
+  await narrow.click("下一页");
+  await expect.poll(() => narrow.state.turns.length).toBe(1);
+  const expected = await visibleText(narrow.page);
+  assert.ok(expected.length > 20);
+  const wide = await setup(t, "跨端", 745, 815, 3, false, { text, preferences: { mode: "page", fontSize: 26 } });
+  await wide.open();
+  await expect(wide.button("下一页")).toBeEnabled();
+  const resumed = await visibleText(wide.page);
+  assert.equal(resumed.slice(0, 25), expected.slice(0, 25));
+  assert.equal(wide.state.turns.length, 0);
+  assert.equal(narrow.state.turns[0].position.charOffset, text.indexOf(expected));
+  await wide.click("上一页");
+  const prefix = await visibleText(wide.page);
+  assert.ok(text.includes(prefix + resumed));
+  await wide.click("下一页");
+  assert.equal(await visibleText(wide.page), resumed);
+  await wide.click("下一页");
+  const following = await visibleText(wide.page);
+  assert.ok(text.includes(resumed + following));
+  await expect.poll(async () => {
+    const { book } = await handlers.get("library.page")({ id: wide.book.id, page: 0 });
+    return book.position.charOffset;
+  }).toBe(text.indexOf(following));
+  // The narrow client still has the older open session. Resolve its next
+  // turn in favour of the host and check the actual start of the screen.
+  await narrow.click("下一页");
+  await narrow.page.getByRole("button", { name: /使用主机/ }).click();
+  await expect.poll(async () => (await visibleText(narrow.page)).slice(0, 25)).toBe(following.slice(0, 25));
+  await narrow.page.setViewportSize({ width: 520, height: 715 });
+  await expect.poll(async () => (await visibleText(narrow.page)).slice(0, 25)).toBe(following.slice(0, 25));
+  await narrow.click("排版");
+  await narrow.click("缩小字号");
+  await narrow.click("返回阅读");
+  await expect.poll(async () => (await visibleText(narrow.page)).slice(0, 25)).toBe(following.slice(0, 25));
+  assert.equal(narrow.state.turns.length, 2);
+});
+
+test("a cached screen survives offline remount, upload and reflow on a second device", async t => {
+  const text = Array.from({ length: 100 }, (_, i) => `故事${i}，小船穿过夜色。`).join("");
+  const laptop = await setup(t, "断网续读", 588, 745, 3, false, { text, preferences: { mode: "page" } });
+  await laptop.button("阅读 断网续读").locator("..").getByRole("button", { name: "离线缓存 TXT" }).click();
+  await expect(laptop.button("移除本机缓存")).toBeVisible();
+  await laptop.open();
+  laptop.state.offline = true;
+  await laptop.click("下一页");
+  const expected = (await visibleText(laptop.page)).slice(0, 25);
+  assert.equal(expected.length, 25);
+  await laptop.page.reload();
+  await laptop.page.setViewportSize({ width: 427, height: 712 });
+  await laptop.start();
+  await laptop.open();
+  await expect.poll(async () => (await visibleText(laptop.page)).slice(0, 25)).toBe(expected);
+  laptop.state.offline = false;
+  await laptop.page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(async () => {
+    const { book } = await handlers.get("library.page")({ id: laptop.book.id, page: 0 });
+    return book.position.charOffset;
+  }).toBe(text.indexOf(expected));
+  const phone = await setup(t, "断网续读", 375, 812, 3, true, { text, preferences: { mode: "page", fontSize: 20 } });
+  await phone.open();
+  await expect.poll(async () => (await visibleText(phone.page)).slice(0, 25)).toBe(expected);
+  assert.equal(phone.state.turns.length, 0);
+});
+
+test("backwards across a block boundary saves the first character of its final screen", async t => {
+  const text = Array.from({ length: 90 }, (_, i) => `沿岸${i}，船只交错。`).join("");
+  const a = await setup(t, "末屏", 355, 625, 3, false, { text, preferences: { mode: "page" } });
+  await a.open();
+  await a.click("目录");
+  await a.click("跳转章节 第2章 示例");
+  await a.click("上一页");
+  await expect.poll(() => a.state.turns.length).toBe(2);
+  const last = await visibleText(a.page);
+  assert.ok(last.length > 0 && text.endsWith(last));
+  assert.equal(a.state.turns[1].position.charOffset, text.length - last.length);
+  const b = await setup(t, "末屏", 690, 750, 3, false, { text, preferences: { mode: "page", fontSize: 18 } });
+  await b.open();
+  await expect.poll(() => visibleText(b.page)).toBe(last);
+  await b.click("下一页");
+  await b.click("上一页");
+  await expect.poll(() => visibleText(b.page)).toBe(last);
+});
+
+test("a shelf already open on the other device picks up a newly synced position", async t => {
+  const text = Array.from({ length: 130 }, (_, i) => `长街${i}，清风送来桂花香。`).join("");
+  const sample = { text, preferences: { mode: "page" } };
+  const a = await setup(t, "常驻书架", 360, 675, 3, false, sample);
+  const b = await setup(t, "常驻书架", 615, 825, 3, false, sample);
+  await b.button("阅读 常驻书架").locator("..").getByRole("button", { name: "离线缓存 TXT" }).click();
+  await expect(b.button("移除本机缓存")).toBeVisible();
+  await a.open();
+  await a.click("下一页");
+  const first = (await visibleText(a.page)).slice(0, 25);
+  await expect.poll(async () => {
+    const { book } = await handlers.get("library.page")({ id: a.book.id, page: 0 });
+    return book.position.charOffset;
+  }).toBe(text.indexOf(first));
+  await b.open();
+  await expect(b.button("下一页")).toBeEnabled();
+  assert.equal((await visibleText(b.page)).slice(0, 25), first);
+  assert.equal(b.state.turns.length, 0);
+  b.state.offline = true;
+  await b.page.reload();
+  await b.start();
+  await b.open();
+  await expect.poll(async () => (await visibleText(b.page)).slice(0, 25)).toBe(first);
+});
+
+test("native line strings and web wraps agree across empty lines, emoji and older progress", async t => {
+  const text = Array.from({ length: 49 }, (_, i) => `Day ${i}。🌿窗外下着雨，小船沿河向前走。`).join("\n\n");
+  const native = await setup(t, "换行位置", 370, 719, 3, true, { text, preferences: { mode: "page" } });
+  // A pre-upgrade record has only an approximate offset. Opening it must
+  // not silently write back a new position.
+  await handlers.get("library.position")({ id: native.book.id, position: { page: 0, offset: 0.33 } });
+  await native.open();
+  await expect(native.button("上一页")).toBeEnabled();
+  assert.equal(native.state.turns.length, 0);
+  await native.click("下一页");
+  await expect.poll(() => native.state.turns.length).toBe(1);
+  const first = (await visibleText(native.page)).slice(0, 25);
+  const saved = native.state.turns[0].position;
+  assert.equal(text.slice(saved.charOffset).replaceAll("\n", "").slice(0, 25), first);
+  const web = await setup(t, "换行位置", 716, 850, 3, false, { text, preferences: { mode: "page" } });
+  await web.open();
+  await expect.poll(async () => (await visibleText(web.page)).slice(0, 25)).toBe(first);
+  await web.click("下一页");
+  await expect.poll(() => web.state.turns.length).toBe(1);
+  const after = await visibleText(web.page);
+  assert.equal(text.slice(web.state.turns[0].position.charOffset).replaceAll("\n", "").slice(0, 25), after.slice(0, 25));
+});
+
+test("a scroll position resumes at the first source line on a wider paged device", async t => {
+  const text = Array.from({ length: 100 }, (_, i) => `晨雾${i}散去，行舟入港。`).join("");
+  const a = await setup(t, "滚动换机", 335, 620, 3, false, { text });
+  await a.open();
+  await expect(a.button("继续下一页 →")).toBeAttached();
+  await a.page.mouse.move(160, 275);
+  await a.page.mouse.wheel(0, 542);
+  await expect.poll(() => a.state.turns.length).toBe(1);
+  const anchor = a.state.turns[0].position.charOffset;
+  assert.ok(anchor > 0);
+  const b = await setup(t, "滚动换机", 659, 804, 3, false, { text, preferences: { mode: "page", fontSize: 18 } });
+  await b.open();
+  await expect.poll(async () => (await visibleText(b.page)).slice(0, 25)).toBe(text.slice(anchor, anchor + 25));
+  assert.equal(b.state.turns.length, 0);
+});
 
 test("arrow keys turn one screen at a time and stay scoped to the focused reading area", async t => {
   const { page, state, button, click, open } = await setup(t, "按键翻页");
