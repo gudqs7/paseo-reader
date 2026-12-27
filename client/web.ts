@@ -1,6 +1,32 @@
 import { AppState, Platform } from "react-native";
 import type { ScreenDriver } from "./awake";
 
+// Request browser chrome removal from the user gesture. The reader's modal
+// still fills the viewport when a phone browser denies or lacks this API.
+export function enterBrowserFullscreen(onLeave: () => void) {
+  if (Platform.OS !== "web" || typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (!document.fullscreenEnabled || document.fullscreenElement || !root.requestFullscreen) return;
+  let closed = false;
+  const leave = () => {
+    if (document.fullscreenElement === root) void document.exitFullscreen().catch(() => {});
+  };
+  const changed = () => {
+    if (!closed && !document.fullscreenElement) onLeave();
+  };
+  try {
+    void root.requestFullscreen({ navigationUI: "hide" }).then(() => {
+      if (closed) leave();
+      else document.addEventListener("fullscreenchange", changed);
+    }).catch(() => {});
+  } catch { return; }
+  return () => {
+    closed = true;
+    document.removeEventListener("fullscreenchange", changed);
+    leave();
+  };
+}
+
 // Undefined hides the setting on desktops. Null means a phone browser
 // without a usable Screen Wake Lock API (for example an insecure origin).
 export function mobileBrowserScreen(): ScreenDriver | null | undefined {

@@ -101,6 +101,123 @@ function mockNativeScreen() {
   } } };
 }
 
+test("mobile fullscreen covers its parent, preserves page start, and keeps reading controls usable", async t => {
+  const { page, state, open, button, click } = await setup(t, "全屏阅读", 390, 844, 80, true, {
+    init: mockNativeScreen, preferences: { mode: "page", theme: "eye" },
+  });
+  await page.locator("#app").evaluate(el => { el.style.height = "565px"; el.style.width = "320px"; });
+  await open();
+  await click("下一页");
+  await expect.poll(() => state.turns.length).toBe(1);
+  const first = (await visibleText(page)).slice(0, 20);
+  const full = page.getByTestId("reader-fullscreen");
+  await click("全屏");
+  await expect(full).toBeVisible();
+  await expect.poll(() => full.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 844 });
+  await expect(button("书架")).toHaveCount(0);
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  assert.equal(state.turns.length, 1);
+  assert.equal(await page.evaluate(() => window.power.acquired.length), 1);
+  await button("点击正文下一页").tap();
+  await expect.poll(() => state.turns.length).toBe(2);
+  const next = (await visibleText(page)).slice(0, 20);
+  assert.notEqual(next, first);
+  await click("上一页");
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  await click("目录");
+  await expect(button("跳转章节 第1章 示例")).toBeInViewport();
+  await click("返回阅读");
+  await click("排版");
+  await click("暗色");
+  await click("返回阅读");
+  await expect(full).toHaveCSS("background-color", "rgb(23, 25, 30)");
+  await page.setViewportSize({ width: 844, height: 390 });
+  await expect.poll(() => full.boundingBox()).toEqual({ x: 0, y: 0, width: 844, height: 390 });
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  await page.setViewportSize({ width: 320, height: 640 });
+  for (const label of ["退出全屏", "上一页", "下一页", "目录", "排版"]) {
+    await expect(button(label)).toBeInViewport({ ratio: 0.99 });
+  }
+  await click("退出全屏");
+  await expect(full).toHaveCount(0);
+  await expect(button("书架")).toBeVisible();
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  assert.equal(state.turns.length, 3);
+});
+
+test("fullscreen restores scroll position, handles back and falls back to viewport when browser refuses", async t => {
+  const { page, button, open, click, state } = await setup(t, "全屏滚动", 375, 720, 4, false, { touch: true });
+  await page.evaluate(() => {
+    Object.defineProperty(document, "fullscreenEnabled", { value: true, configurable: true });
+    document.documentElement.requestFullscreen = async () => { throw new Error("unsupported"); };
+    document.getElementById("app").style.height = "520px";
+  });
+  await open();
+  await expect(button("继续下一页 →")).toBeAttached();
+  await page.mouse.move(165, 275);
+  await page.mouse.wheel(0, 440);
+  await expect.poll(() => state.turns.length).toBe(1);
+  const saved = state.turns[0].position;
+  assert.ok(saved.charOffset > 0);
+  const topLine = () => page.getByText("行1 测试中文", { exact: false }).evaluate(el => {
+    const clip = el.parentElement.parentElement.parentElement.getBoundingClientRect();
+    const stride = parseFloat(getComputedStyle(el).lineHeight);
+    const line = Math.floor((clip.top - el.getBoundingClientRect().top + 0.5) / stride);
+    return el.textContent.split("\n")[line];
+  });
+  const first = await topLine();
+  assert.ok(first);
+  await click("全屏");
+  await expect(page.getByTestId("reader-fullscreen")).toBeVisible();
+  await expect.poll(topLine).toBe(first);
+  await click("目录");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("reader-fullscreen")).toBeVisible();
+  await expect(button("继续下一页 →")).toBeAttached();
+  await page.keyboard.press("Escape");
+  await expect(button("全屏")).toBeVisible();
+  await expect.poll(topLine).toBe(first);
+  await click("书架");
+  assert.equal(state.turns.length, 1);
+});
+
+test("mobile browser fullscreen keeps legacy page starts and follows browser exit without saving", async t => {
+  const { page, state, book, open, click, button } = await setup(t, "旧版全屏", 390, 844, 5, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await handlers.get("library.position")({ id: book.id, position: { page: 0, offset: 0.35 } });
+  await page.evaluate(() => {
+    document.getElementById("app").style.height = "500px";
+    let active = null;
+    Object.defineProperties(document, {
+      fullscreenEnabled: { value: true, configurable: true },
+      fullscreenElement: { get: () => active, configurable: true },
+    });
+    document.documentElement.requestFullscreen = async () => {
+      active = document.documentElement;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    };
+    document.exitFullscreen = async () => {
+      active = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    };
+  });
+  await open();
+  await expect(button("上一页")).toBeEnabled();
+  const first = (await visibleText(page)).slice(0, 20);
+  await click("全屏");
+  await expect(button("退出全屏")).toBeVisible();
+  assert.equal(await page.evaluate(() => !!document.fullscreenElement), true);
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  await page.evaluate(() => document.exitFullscreen());
+  await expect(button("全屏")).toBeVisible();
+  await expect.poll(async () => (await visibleText(page)).slice(0, 20)).toBe(first);
+  await click("全屏");
+  await click("退出全屏");
+  assert.equal(await page.evaluate(() => !!document.fullscreenElement), false);
+  assert.equal(state.turns.length, 0);
+});
+
 test("mobile reading extends the 10-minute idle limit on turns and touch, suspends in the background", async t => {
   const { page, open, click, button, state } = await setup(t, "阅读保亮", 390, 844, 5, true, {
     init: mockNativeScreen, clock: true, preferences: { mode: "page" },
@@ -204,6 +321,7 @@ test("mobile browser releases on hide and does not request a desktop lock", asyn
   const desktop = await setup(t, "电脑浏览器", 840, 720, 5, false, { init: browserWake });
   await desktop.open();
   await expect(desktop.button("继续下一页 →")).toBeAttached();
+  await expect(desktop.button("全屏")).toHaveCount(0);
   await desktop.click("排版");
   await expect(desktop.page.getByText("阅读保亮", { exact: true })).toHaveCount(0);
   assert.deepEqual(await desktop.page.evaluate(() => window.power.acquired), []);
