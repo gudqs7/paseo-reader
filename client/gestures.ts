@@ -64,7 +64,7 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
   const cancelTouch = () => {
     cancelTap();
     confirmTap();
-    slide.finish(0);
+    slide.finish();
     touch.current = null;
     ignoreClickUntil.current = Date.now() + 500;
   };
@@ -108,9 +108,9 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
     const axis = lockAxis(start, dx, dy);
     if (axis === "x") {
       slide.move(dx);
-      slide.finish(dx, Math.abs(dx) >= SWIPE_DISTANCE ? dx < 0 ? next : previous : undefined);
+      slide.finish(Math.abs(dx) >= SWIPE_DISTANCE ? dx < 0 ? next : previous : undefined);
     } else {
-      slide.finish(0);
+      slide.finish();
       if (!scrolling && axis === "y" && Math.abs(dy) >= SWIPE_DISTANCE) (dy < 0 ? next : previous)();
     }
   };

@@ -1,9 +1,23 @@
 // Native test adapter. The renderer is Chromium, but the plugin gets the
 // native Text event with line strings instead of access to DOM ranges.
 import { forwardRef, useLayoutEffect, useRef } from "react";
-import { Text as WebText } from "react-native-web";
+import { Animated as WebAnimated, Text as WebText } from "react-native-web";
 export * from "react-native-web";
 export const Platform = { OS: "ios" };
+// Emulate a native view that retains its last driver-written transform when
+// React replaces an Animated.Value with an unchanged static zero.
+export const Animated = {
+  ...WebAnimated,
+  View: forwardRef(function AnimatedView({ style, ...props }, ref) {
+    const driver = useRef(null);
+    if (window.retainNativeTranslation && props.testID === "page-track") {
+      const x = style.transform[0].translateX;
+      if (x instanceof WebAnimated.Value) driver.current = x;
+      else if (driver.current) style = { ...style, transform: [{ translateX: driver.current }] };
+    }
+    return <WebAnimated.View {...props} ref={ref} style={style} />;
+  }),
+};
 const listeners = new Set();
 export const AppState = {
   currentState: "active",

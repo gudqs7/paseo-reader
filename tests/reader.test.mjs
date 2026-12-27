@@ -217,6 +217,65 @@ test("a swipe cannot also trigger a tap, even with a synthetic click after relea
   await expect.poll(() => state.turns.length).toBe(2);
 });
 
+test("native fullscreen recenters the live text after removing the preview even if native transforms persist", async t => {
+  const { page, open, click, state } = await setup(t, "留屏", 390, 844, 9, true, {
+    preferences: { mode: "page", theme: "eye" },
+    init: () => { window.retainNativeTranslation = true; },
+  });
+  await open();
+  await click("全屏");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(20);
+  const track = page.getByTestId("page-track");
+  for (const [i, direction] of [1, 1, -1, -1].entries()) {
+    const finger = await drag(page);
+    await finger.move(-direction * 145);
+    const preview = page.getByTestId(direction > 0 ? "preview-next" : "preview-previous");
+    await expect(preview).toBeInViewport();
+    const expected = await screenText(preview);
+    assert.ok(expected.length > 0);
+    await finger.release();
+    await expect.poll(() => state.turns.length).toBe(i + 1);
+    await expect(preview).toHaveCount(0);
+    await expect(page.getByTestId("fullscreen-progress")).toBeInViewport();
+    const bounds = await track.boundingBox();
+    assert.equal(bounds.x, 0, "the progress indicator is visible but the text is offscreen");
+    assert.equal(await visibleText(page), expected);
+  }
+});
+
+test("release eases the page into place and slows rollback without changing finger tracking", async t => {
+  const { page, open, click, state } = await setup(t, "松手动画", 390, 844, 5, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await open();
+  await click("全屏");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(20);
+  const track = page.getByTestId("page-track");
+  for (const distance of [32, 130]) {
+    const finger = await drag(page);
+    await finger.move(-distance);
+    await expect.poll(async () => (await track.boundingBox()).x).toBe(-distance);
+    await track.evaluate(el => {
+      window.releaseTime = null;
+      window.addEventListener("touchend", () => {
+        const start = performance.now();
+        const sample = () => {
+          if (Math.abs(el.getBoundingClientRect().x) < 0.01) window.releaseTime = performance.now() - start;
+          else requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+      }, { once: true });
+    });
+    await finger.release();
+    await page.waitForFunction(() => window.releaseTime !== null, undefined, { timeout: 2500 });
+    const elapsed = await page.evaluate(() => window.releaseTime);
+    t.diagnostic(`${distance}px release to center: ${Math.round(elapsed)} ms`);
+    assert.ok(elapsed >= (distance === 32 ? 90 : 170));
+    await expect(page.getByTestId("preview-next")).toHaveCount(0);
+    assert.equal(state.turns.length, distance === 32 ? 0 : 1);
+  }
+});
+
 test("fullscreen release never uncovers a blank or stale page, including chapter transitions", async t => {
   const { page, open, click, state } = await setup(t, "连续翻页", 390, 844, 9, true, {
     preferences: { mode: "page", theme: "mist" },
@@ -800,6 +859,8 @@ async function screenText(locator) {
       node.checkVisibility({ opacityProperty: true }));
     if (!body) return "";
     const clip = body.parentElement.getBoundingClientRect();
+    const viewport = root.closest('[data-testid="reading-surface"]').getBoundingClientRect();
+    if (clip.right <= viewport.left || clip.left >= viewport.right) return "";
     const node = body.firstChild;
     const range = document.createRange();
     let visible = "";

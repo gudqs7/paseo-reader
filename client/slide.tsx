@@ -27,6 +27,9 @@ type Drag = {
 
 export function usePageSlide(position: Position, neighbor: (direction: Direction) => Neighbor | undefined) {
   const key = `${position.page}:${position.offset}:${position.charOffset}`;
+  // Never detach the live text from its Animated.Value. On native, swapping
+  // the driver for a numeric zero can leave the text a full viewport away.
+  const [x] = useState(() => new Animated.Value(0));
   const [sheet, setSheet] = useState<Sheet>();
   const active = useRef<Drag | undefined>(undefined);
   const width = useRef(0);
@@ -38,17 +41,18 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     settling.current = false;
     held.current = 0;
     drag?.sheet.x.stopAnimation();
+    x.setValue(0);
     setSheet(undefined);
   };
   useLayoutEffect(() => () => {
     const drag = active.current;
     active.current = undefined;
     drag?.sheet.x.stopAnimation();
-  }, []);
+    x.stopAnimation();
+  }, [x]);
 
-  // During a swipe the two layers share an offset. When the destination is
-  // laid out, put the reader back at zero *under* the stationary incoming
-  // page. Never drive the finished native animation back through the screen.
+  // Keep the incoming layer stationary while explicitly recentering the
+  // live text underneath it. Only remove the cover after a paint.
   const landed = !!sheet && sheet.source !== key;
   useLayoutEffect(() => {
     if (!sheet) return;
@@ -61,15 +65,18 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     active.current = undefined;
     settling.current = false;
     held.current = 0;
-    // Let the newly positioned text paint once before removing its cover.
+    x.setValue(0);
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => setSheet(old => old === sheet ? undefined : old));
     });
     return () => cancelAnimationFrame(frame);
-  }, [sheet, landed]);
+  }, [sheet, landed, x]);
 
-  const translate = (layer: Sheet, dx: number) =>
-    layer.x.setValue(PixelRatio.roundToNearestPixel(Math.max(-layer.width, Math.min(dx, layer.width))));
+  const translate = (layer: Sheet, dx: number) => {
+    const offset = PixelRatio.roundToNearestPixel(Math.max(-layer.width, Math.min(dx, layer.width)));
+    x.setValue(offset);
+    layer.x.setValue(offset);
+  };
   const ready = (layer: Sheet) => {
     const drag = active.current;
     if (!drag || drag.sheet !== layer || drag.ready) return;
@@ -92,6 +99,7 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
       if (current) { reset(); held.current = dx; }
       return;
     }
+    if (current) x.setValue(0);
     const layer = { direction, content, source: key, width: width.current, x: new Animated.Value(0) };
     active.current = { sheet: layer, ready: false, committing: false };
     setSheet(layer);
@@ -101,7 +109,7 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     if (held.current && !active.current) move(held.current);
   });
 
-  const finish = (dx: number, turn?: () => void) => {
+  const finish = (turn?: () => void) => {
     if (settling.current) return;
     const drag = active.current;
     if (!drag) { held.current = 0; turn?.(); return; }
@@ -109,12 +117,14 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     settling.current = true;
     const { sheet: layer } = drag;
     const end = turn ? -layer.direction * layer.width : 0;
-    const remaining = Math.min(1, Math.abs(end - dx) / layer.width);
+    const remaining = Math.min(1, Math.abs(end - held.current) / layer.width);
+    const duration = Math.round(turn ? 105 + 145 * remaining : 115 + 90 * remaining);
     const run = () => {
-      Animated.timing(layer.x, {
-        toValue: end, duration: Math.round(70 + 100 * remaining),
+      const timing = (value: Animated.Value) => Animated.timing(value, {
+        toValue: end, duration,
         easing: Easing.out(Easing.cubic), useNativeDriver: Platform.OS !== "web",
-      }).start(({ finished }) => {
+      });
+      Animated.parallel([timing(x), timing(layer.x)]).start(({ finished }) => {
         if (active.current !== drag) return;
         if (!finished || !turn) { reset(); return; }
         // The native driver reports completion before copying its final
@@ -136,7 +146,7 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
     width.current = value;
     if (held.current && !active.current) move(held.current);
   };
-  return { x: landed ? 0 : sheet?.x ?? 0, sheet, move, finish, resize, ready, settling };
+  return { x, sheet, move, finish, resize, ready, settling };
 }
 
 export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, onReady }: {
