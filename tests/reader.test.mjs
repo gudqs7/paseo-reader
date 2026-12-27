@@ -23,7 +23,9 @@ before(async () => {
   } });
   const options = {
     entryPoints: ["tests/browser.jsx"], platform: "browser", bundle: true, write: false, jsx: "automatic",
-    alias: { "react-native": "react-native-web" }, define: { "process.env.NODE_ENV": '"production"', __DEV__: "false" },
+    alias: { "react-native": "react-native-web" },
+    // Match Metro's global alias used by React Native Web Animated.
+    define: { "process.env.NODE_ENV": '"production"', __DEV__: "false", global: "globalThis" },
   };
   script = (await build(options)).outputFiles[0].text;
   // Keep the test renderer in Chromium, but give plugin code the native
@@ -107,22 +109,165 @@ async function doubleTap(page) {
   await area.tap();
 }
 
-async function swipe(page, dx, dy) {
+test("single tap paints the next screen promptly, before synchronization completes", async t => {
+  const { page, state, open, button, click } = await setup(t, "点击延迟", 390, 844, 12, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await open();
+  await click("全屏");
+  await expect(page.getByTestId("fullscreen-progress")).toHaveText("0.00%");
+  const area = button("点击正文下一页");
+  const save = Promise.withResolvers();
+  t.after(() => save.resolve());
+  state.delay = name => name === "library.position" ? save.promise : undefined;
+  await area.evaluate(el => {
+    el.addEventListener("touchend", () => {
+      const start = performance.now();
+      const check = () => {
+        const progress = document.querySelector("[data-testid=fullscreen-progress]");
+        if (progress?.textContent !== "0.00%") window.turnTime = performance.now() - start;
+        else requestAnimationFrame(check);
+      };
+      requestAnimationFrame(check);
+    }, { once: true });
+  });
+  await area.tap();
+  await page.waitForFunction(() => window.turnTime > 0);
+  const latency = await page.evaluate(() => window.turnTime);
+  t.diagnostic(`tap to displayed screen: ${latency.toFixed(1)} ms`);
+  assert.equal(state.turns.length, 0);
+  save.resolve();
+  await expect.poll(() => state.turns.length).toBe(1);
+  assert.ok(latency < 190);
+});
+
+async function drag(page) {
   const bounds = await page.getByTestId("reading-surface").boundingBox();
   const input = await page.context().newCDPSession(page);
-  const send = (type, fraction) => input.send("Input.dispatchTouchEvent", {
-    type, touchPoints: type === "touchEnd" ? [] : [{
-      x: bounds.x + bounds.width / 2 + fraction * dx,
-      y: bounds.y + bounds.height / 2 + fraction * dy,
+  const send = (type, dx, dy) => input.send("Input.dispatchTouchEvent", {
+    type, touchPoints: dx === undefined ? [] : [{
+      x: bounds.x + bounds.width / 2 + dx, y: bounds.y + bounds.height / 2 + dy,
     }],
   });
-  try {
-    await send("touchStart", 0);
-    await send("touchMove", 0.45);
-    await send("touchMove", 1);
-    await send("touchEnd", 1);
-  } finally { await input.detach(); }
+  await send("touchStart", 0, 0);
+  return {
+    move: (dx, dy = 0) => send("touchMove", dx, dy),
+    async release(cancel = false) {
+      try { await send(cancel ? "touchCancel" : "touchEnd"); }
+      finally { await input.detach(); }
+    },
+  };
 }
+async function swipe(page, dx, dy) {
+  const finger = await drag(page);
+  await finger.move(0.45 * dx, 0.45 * dy);
+  await finger.move(dx, dy);
+  await finger.release();
+}
+
+test("page follows the finger; rollback and cancellation never save, preview matches both directions", async t => {
+  const { page, open, click, button, state } = await setup(t, "拖动预览", 390, 844, 6, true, {
+    preferences: { mode: "page", theme: "sand" },
+  });
+  await open();
+  await click("全屏");
+  await expect(page.getByTestId("fullscreen-progress")).toHaveText("0.00%");
+  const track = page.getByTestId("page-track");
+  const x = async () => Math.round((await track.boundingBox()).x);
+  const ahead = page.getByTestId("preview-next");
+  const back = page.getByTestId("preview-previous");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(20);
+  const first = await visibleText(page);
+  const firstDrag = await drag(page);
+  await firstDrag.move(-66);
+  await expect.poll(x).toBe(-66);
+  await firstDrag.move(-164);
+  await expect.poll(x).toBe(-164);
+  assert.equal(Math.round((await ahead.boundingBox()).x), 226);
+  await expect(ahead).toBeInViewport();
+  const preview = await screenText(ahead);
+  assert.notEqual(preview, first);
+  assert.ok(preview.length > 20);
+  assert.equal(state.turns.length, 0);
+  await firstDrag.move(-21);
+  await firstDrag.release();
+  await expect.poll(x).toBe(0);
+  await expect(ahead).toHaveCount(0);
+  assert.equal(await visibleText(page), first);
+  assert.equal(state.turns.length, 0);
+  const cancelled = await drag(page);
+  await cancelled.move(-152);
+  await expect.poll(x).toBe(-152);
+  await cancelled.release(true);
+  await expect.poll(x).toBe(0);
+  assert.equal(state.turns.length, 0);
+  await swipe(page, -130, 0);
+  await expect.poll(() => state.turns.length).toBe(1);
+  await expect.poll(x).toBe(0);
+  assert.equal(await visibleText(page), preview);
+  const reverse = await drag(page);
+  await reverse.move(156);
+  await expect.poll(x).toBe(156);
+  await expect(back).toBeInViewport();
+  assert.equal(await screenText(back), first);
+  assert.equal(state.turns.length, 1);
+  await reverse.release();
+  await expect.poll(() => state.turns.length).toBe(2);
+  assert.equal(await visibleText(page), first);
+  await swipe(page, 140, 0);
+  await expect.poll(x).toBe(0);
+  assert.equal(state.turns.length, 2);
+  await expect(button("点击正文下一页")).toBeVisible();
+});
+
+test("cross-chapter swipes show the actual preceding last screen and next chapter while held", async t => {
+  const { page, open, click, state } = await setup(t, "跨章预览", 390, 844, 6, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await open();
+  await click("目录");
+  await click("跳转章节 第2章 示例");
+  await click("全屏");
+  await expect(page.getByTestId("fullscreen-progress")).toHaveText("16.67%");
+  const previous = page.getByTestId("preview-previous");
+  const next = page.getByTestId("preview-next");
+  await expect.poll(() => visibleText(page)).toBe("短章正文2");
+  const finger = await drag(page);
+  await finger.move(180);
+  await expect(previous).toBeInViewport();
+  const ending = await screenText(previous);
+  assert.ok(ending.endsWith("行42 测试中文阅读。🌿"));
+  assert.equal(state.turns.length, 1);
+  await finger.release();
+  await expect.poll(() => state.turns.length).toBe(2);
+  assert.equal(await visibleText(page), ending);
+  const forward = await drag(page);
+  await forward.move(-170);
+  await expect(next).toBeInViewport();
+  assert.equal(await screenText(next), "短章正文2");
+  await forward.release();
+  await expect.poll(() => state.turns.length).toBe(3);
+  assert.equal(await visibleText(page), "短章正文2");
+});
+
+test("a second tap after the quick preview restores the original position with no writes", async t => {
+  const { page, open, button, state } = await setup(t, "快速双击", 390, 844, 6, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await open();
+  await expect(button("下一页")).toBeEnabled();
+  const first = await visibleText(page);
+  const area = page.getByTestId("reading-surface");
+  await area.tap();
+  await page.waitForTimeout(105);
+  assert.notEqual(await visibleText(page), first);
+  await area.tap();
+  await expect(page.getByTestId("reader-fullscreen")).toBeVisible();
+  await page.waitForTimeout(300);
+  assert.ok((await visibleText(page)).startsWith(first.slice(0, 25)));
+  assert.equal(state.turns.length, 0);
+}
+);
 
 test("mobile fullscreen covers its parent, hides menus and supports double taps and swipes", async t => {
   const { page, state, open, button, click } = await setup(t, "全屏阅读", 390, 844, 80, true, {
@@ -257,6 +402,52 @@ test("mobile browser fullscreen keeps legacy page starts and follows browser exi
   await expect(button("全屏")).toBeVisible();
   assert.equal(await page.evaluate(() => !!document.fullscreenElement), false);
   assert.equal(state.turns.length, 0);
+});
+
+test("a slow neighbour appears under a held finger without exposing a blank page or advancing", async t => {
+  const { page, state, open, button, click } = await setup(t, "慢速预览", 390, 844, 6, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  const pending = Promise.withResolvers();
+  t.after(() => pending.resolve());
+  state.delay = (name, input) => name === "library.page" && input.page === 2 ? pending.promise : undefined;
+  await open();
+  await click("目录");
+  await click("跳转章节 第2章 示例");
+  await expect(button("下一页")).toBeEnabled();
+  await click("全屏");
+  await expect.poll(() => visibleText(page)).toBe("短章正文2");
+  const finger = await drag(page);
+  const track = page.getByTestId("page-track");
+  const preview = page.getByTestId("preview-next");
+  await finger.move(-145);
+  assert.equal((await track.boundingBox()).x, 0);
+  await expect(preview).toHaveCount(0);
+  pending.resolve();
+  await expect(preview).toBeInViewport();
+  assert.equal(Math.round((await track.boundingBox()).x), -145);
+  assert.equal(await screenText(preview), "短章正文3");
+  await finger.release(true);
+  await expect(preview).toHaveCount(0);
+  assert.equal(state.turns.length, 1);
+  assert.equal(await visibleText(page), "短章正文2");
+});
+
+test("a quick panel close keeps an already displayed tap exactly once", async t => {
+  const { page, state, open, button } = await setup(t, "点击后关闭", 390, 844, 6, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await open();
+  await expect(button("下一页")).toBeEnabled();
+  const first = await visibleText(page);
+  await button("点击正文下一页").tap();
+  await page.waitForTimeout(120);
+  assert.notEqual(await visibleText(page), first);
+  await page.evaluate(() => window.unmount());
+  await expect.poll(() => state.turns.length).toBe(1);
+  await page.waitForTimeout(310);
+  assert.equal(state.turns.length, 1);
+  assert.ok(state.turns[0].position.charOffset > 0);
 });
 
 test("fullscreen web swipes turn once, ignore small drags and never treat a double tap as a turn", async t => {
@@ -442,7 +633,10 @@ test("mobile browser releases on hide and does not request a desktop lock", asyn
 
 // Inspect actual visible text, independently of the positions sent over RPC.
 async function visibleText(page) {
-  return page.getByRole("button", { name: /点击正文下一页|全书完/ }).evaluate(root => {
+  return screenText(page.getByRole("button", { name: /点击正文下一页|全书完/ }));
+}
+async function screenText(locator) {
+  return locator.evaluate(root => {
     const body = [...root.querySelectorAll("*")].find(node =>
       getComputedStyle(node).position === "absolute" && node.firstChild?.nodeType === 3 &&
       node.checkVisibility({ opacityProperty: true }));
@@ -793,6 +987,8 @@ test("a slow chapter turn keeps the last screen visible until its replacement is
     const before = (await view()).top;
     await body.click();
     await expect.poll(async () => (await view()).top).toBeLessThan(before);
+    // Start another single tap only after the previous tap has been confirmed.
+    await expect.poll(() => state.turns.length).toBe(n + 1);
   }
   const finalScreen = await view();
   assert.ok(finalScreen.end);
@@ -1053,12 +1249,15 @@ test("long directory restores after filtering; pages cover every line and revers
   const [start, size, total] = await bounds();
   assert.equal(start, 0);
   assert.equal(total, 42);
+  await expect.poll(() => state.turns.length).toBe(2);
   for (let n = size; n < total; n += size) {
     await click("点击正文下一页");
     await expect.poll(bounds).toEqual([n, size, total]);
+    await expect.poll(() => state.turns.length).toBe(2 + n / size);
   }
   await click("点击正文下一页");
   await expect(page.getByText("短章正文2", { exact: true })).toBeVisible();
+  await expect.poll(() => state.turns.length).toBe(2 + Math.ceil(total / size));
   await click("上一页");
   await expect.poll(bounds).toEqual([Math.floor((total - 1) / size) * size, size, total]);
   const turns = state.turns.length;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { Animated, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc } from "@getpaseo/plugin/client";
 import { readPage, savePreferences, type Book, type Position, type Preferences } from "../shared/library";
@@ -10,6 +10,7 @@ import { ChapterDirectory } from "./directory";
 import { bindPageTurns, bindReadingSurface, enterBrowserFullscreen } from "./web";
 import { FullscreenProgress, FullscreenReader } from "./fullscreen";
 import { useReadingGestures } from "./gestures";
+import { PagePreview, usePageSlide, type Direction, type Neighbor } from "./slide";
 import { atCharacter, lineAt, MeasuredText, type Lines } from "./lines";
 import { useReadingScreen } from "./awake";
 
@@ -26,7 +27,13 @@ const themes = {
     foreground: "#263942", foregroundMuted: "#415e6b", accent: "#27596a", accentForeground: "#f2fbff", statusDanger: "#992f34" },
 };
 
-type Target = Position & { save?: boolean };
+type Target = Position & { save?: boolean; tentative?: boolean };
+type Block = { text: string; title: string };
+
+function bodyText(format: Book["format"], block: Block) {
+  return format === "EPUB" && block.text.startsWith(block.title + "\n")
+    ? block.text.slice(block.title.length).trimStart() || block.text : block.text;
+}
 
 // Brief network activity shouldn't change the header on every tap.
 function useDelayedFlag(active: boolean) {
@@ -72,13 +79,11 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
   const screen = useReadingScreen(prefs.keepAwake && !!data.data && !panel && !entry?.conflict);
   const pendingStatus = useDelayedFlag(!!entry?.pending);
   const loadingStatus = useDelayedFlag(waiting);
-  useEffect(() => {
-    if (data.data?.page !== page || waiting) return;
-    // Only warm immediate neighbours. Speculative reads never change position.
-    for (const adjacent of [page + 1, page - 1]) {
-      if (adjacent >= 0 && adjacent < book.pageCount) void client.prefetchQuery(pageQuery(adjacent));
-    }
-  }, [client, pageQuery, page, data.data?.page, waiting, book.pageCount]);
+  // Subscribe to the neighbouring blocks so a swipe can display them without
+  // advancing the current query or saving any reading progress.
+  const center = data.data?.page ?? page;
+  const before = useQuery({ ...pageQuery(center - 1), enabled: !!data.data && center > 0 });
+  const after = useQuery({ ...pageQuery(center + 1), enabled: !!data.data && center + 1 < book.pageCount });
   const updatePrefs = (next: Preferences) => {
     setPrefs(next);
     setPrefsError(undefined);
@@ -90,13 +95,31 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
       catch { setPrefsError(new Error("排版仅在本机生效，未能保存到主机。")); }
     });
   };
-  const go = (position: Position) => {
+  const go = (position: Position, tentative = false) => {
     if (waiting) return;
     screen.touch();
     setPanel(null);
-    setTarget({ ...position, save: true });
+    setTarget(tentative ? { ...position, tentative: true } : { ...position, save: true });
   };
+  const confirmTap = useCallback(() => {
+    setTarget(current => {
+      if (!current.tentative) return current;
+      const { tentative, ...position } = current;
+      return { ...position, save: true };
+    });
+  }, []);
+  // A failed read can unmount the gesture handler before its confirmation
+  // timer fires. Keep the normal retry / return-to-page path available.
+  useEffect(() => {
+    if (target.tentative && data.error && !data.data) confirmTap();
+  }, [target.tentative, data.error, data.data, confirmTap]);
   const lastShown = useRef(book.position);
+  const visibleTap = useRef<Position | undefined>(undefined);
+  // Closing the whole panel confirms a tap that is already on screen.
+  // Double tapping only replaces the inner surface, so it never saves here.
+  useLayoutEffect(() => () => {
+    if (visibleTap.current) queue.turn(book, visibleTap.current);
+  }, [book, queue]);
   const remember = useCallback((position: Position) => { lastShown.current = position; }, []);
   const displayed = useRef<Position>(book.position);
   const exitFullscreen = () => {
@@ -124,14 +147,21 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
   const toggle = (name: "toc" | "settings") => {
     // Opening a panel cancels a still-pending turn. A late response may warm
     // the cache but must not move the reader or save a different chapter.
-    if (waiting || !target.save) setTarget(lastShown.current);
+    if (target.tentative && !waiting) confirmTap();
+    else if (waiting || !target.save) setTarget(lastShown.current);
     setPanel(panel === name ? null : name);
   };
   // A backwards turn to an unseen block needs its last screen measured first.
   // Never persist the temporary end-of-block marker as a reading position.
   useLayoutEffect(() => {
+    visibleTap.current = undefined;
     if (waiting || data.data?.page !== target.page) return;
     displayed.current = target;
+    if (target.tentative) {
+      const { tentative, ...position } = target;
+      visibleTap.current = position;
+      return;
+    }
     if (!target.save || target.offset === 1) return;
     const { save, ...position } = target;
     lastShown.current = position;
@@ -214,9 +244,10 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
           fullscreen={fullscreen} toggleFullscreen={fullscreen ? exitFullscreen : enterFullscreen}
           remember={remember} onActivity={screen.touch}
           saveScroll={position => queue.turn(book, position)}
-          text={book.format === "EPUB" && data.data.text.startsWith(data.data.title + "\n")
-            ? data.data.text.slice(data.data.title.length).trimStart() || data.data.text : data.data.text}
-          go={go} />
+          text={bodyText(book.format, data.data)}
+          before={before.data && bodyText(book.format, before.data)}
+          after={after.data && bodyText(book.format, after.data)}
+          waiting={waiting} go={go} confirmTap={confirmTap} />
       : data.error ? <View style={{ padding: 16, gap: 12 }}>
         <ErrorMessage error={data.error} colors={c} />
         <Button colors={c} onPress={() => void data.refetch()}>重新加载正文</Button>
@@ -231,9 +262,11 @@ export function Reader({ book, host, queue, cached, initialPreferences, colors, 
 // Server pages are immutable text blocks. Render the entire block at its true
 // width so line wrapping is identical on both sides of every screen boundary.
 // A non-scrollable window exposes an integral number of lines at a time.
-function Page({ book, colors: c, prefs, target: requested, title: heading, text: body, go, remember, onActivity, saveScroll, fullscreen, toggleFullscreen }: {
+function Page({ book, colors: c, prefs, target: requested, title: heading, text: body, go, remember,
+  onActivity, saveScroll, fullscreen, toggleFullscreen, before, after, waiting, confirmTap }: {
   book: Book; colors: Colors; prefs: Preferences; target: Target; title: string; text: string;
-  go: (position: Position) => void;
+  go: (position: Position, tentative?: boolean) => void;
+  before?: string; after?: string; waiting: boolean; confirmTap: () => void;
   remember: (position: Position) => void; onActivity: () => void; saveScroll: (position: Position) => void;
   fullscreen: boolean; toggleFullscreen: () => void;
 }) {
@@ -279,23 +312,39 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
       remember(atCharacter(page, text, layout.starts[start]));
     }
   }, [scrolling, ready, switching, target, page, text, layout, start, go, remember]);
-  const next = () => {
-    if (!ready || last || switching) return;
-    if (!scrolling && end < lines) go(atCharacter(page, text, layout.starts[end]));
-    else {
-      if (!scrolling) previousEnd.current = atCharacter(page, text, layout.starts[start]);
-      go({ page: page + 1, offset: 0 });
+  const destination = (direction: Direction): Position | undefined => {
+    if (waiting || !ready || switching || (direction === 1 ? last : first)) return;
+    if (direction === 1) return !scrolling && end < lines
+      ? atCharacter(page, text, layout.starts[end]) : { page: page + 1, offset: 0 };
+    if (!scrolling && start > 0) return atCharacter(page, text, layout.starts[Math.max(0, start - capacity)]);
+    if (!scrolling && previousEnd.current?.page === page - 1) return previousEnd.current;
+    return { page: page - 1, offset: scrolling ? 0 : 1 };
+  };
+  const turn = (direction: Direction, tentative = false) => {
+    const to = destination(direction);
+    if (!to) return;
+    if (!scrolling && to.page > page) previousEnd.current = atCharacter(page, text, layout.starts[start]);
+    go(to, tentative);
+  };
+  const next = () => turn(1);
+  const previous = () => turn(-1);
+  const neighbor = (direction: Direction): Neighbor | undefined => {
+    const to = destination(direction);
+    if (!to) return;
+    if (to.page === page) {
+      const line = lineAt(layout.starts, to.charOffset ?? 0);
+      return { text, line, rows: line === 0 ? layout.origin % capacity || capacity : capacity,
+        anchor: layout.starts[layout.origin] };
     }
+    const adjacent = direction === 1 ? after : before;
+    if (!adjacent) return;
+    return { text: adjacent.slice(to.charOffset ?? 0), line: to.offset === 1 ? "last" : 0, rows: capacity };
   };
-  const previous = () => {
-    if (!ready || first || switching) return;
-    if (!scrolling && start > 0) go(atCharacter(page, text, layout.starts[Math.max(0, start - capacity)]));
-    else if (!scrolling && previousEnd.current?.page === page - 1) go(previousEnd.current);
-    else go({ page: page - 1, offset: scrolling ? 0 : 1 });
-  };
+  const slide = usePageSlide(target, neighbor);
   const pane = useRef<View>(null);
   const surface = useRef<View>(null);
-  const gestures = useReadingGestures({ fullscreen, scrolling, position: target, previous, next, toggle: toggleFullscreen });
+  const gestures = useReadingGestures({ fullscreen, scrolling, position: target, previous, next, toggle: toggleFullscreen,
+    previewTap: () => turn(1, true), confirmTap, slide });
   useLayoutEffect(() => bindReadingSurface(surface.current, scrolling, fullscreen, toggleFullscreen, gestures.secondTouch),
     [scrolling, fullscreen, toggleFullscreen, gestures.secondTouch]);
   const turns = useRef({ previous, next });
@@ -309,40 +358,46 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
       else turns.current.previous();
     });
   }, [scrolling]);
-  const progress = last ? 100 : Math.floor(100 * (page + (layout.starts[start] ?? 0) / Math.max(1, text.length)) / book.pageCount);
+  const [scrollFraction, setScrollFraction] = useState(target.offset);
+  const fraction = scrolling ? scrollFraction : last && ready ? 1 : (layout.starts[start] ?? 0) / Math.max(1, text.length);
+  const progress = Math.floor(100 * (page + fraction) / book.pageCount);
   return <View ref={pane} tabIndex={!scrolling && Platform.OS === "web" ? -1 : undefined} style={{ flex: 1, minHeight: 0 }}>
-    <View ref={surface} testID="reading-surface" style={{ flex: 1, minHeight: 0 }} {...gestures.handlers}>
-    {scrolling ? <ScrollBody key={`${page}:${target.offset}:${target.charOffset}`} target={target}
-      onMove={position => { onActivity(); remember(position); }} save={saveScroll}
-      title={title} text={text} colors={c} bodyStyle={bodyStyle} last={last} next={next} fullscreen={fullscreen} total={book.pageCount} />
-    : <Pressable accessibilityRole="button" accessibilityLabel={last ? "全书完" : "点击正文下一页"}
-      onPress={event => gestures.click(event.nativeEvent)}
-      style={{ flex: 1, minHeight: 0, paddingHorizontal: 16, paddingTop: 10, paddingBottom: fullscreen ? 25 : 10 }}>
-      <View style={{ flex: 1, width: "100%", maxWidth: 820, alignSelf: "center", gap: 8 }} pointerEvents="none">
-        {!fullscreen && <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{title}</Text>}
-        <View onLayout={event => {
-          const size = event.nativeEvent.layout;
-          setViewport({ width: size.width, height: size.height });
-        }} style={{ flex: 1, minHeight: 0 }}>
-          <View style={{ height: rows * lineHeight, overflow: "hidden", opacity: ready ? 1 : 0 }}>
-            {(switching ? [shown, incoming] : [shown]).map(block => {
-              const number = block.target.page;
-              const hidden = number !== page;
-              return <MeasuredText key={`${number}:${width}:${height}`} suppressHighlighting allowFontScaling={false}
-                text={block.text} anchor={block.target.charOffset} lineHeight={lineHeight}
-                accessibilityElementsHidden={hidden} importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
-                aria-hidden={hidden}
-                onLines={number === requested.page ? measured => setLayout({ page: number, ...measured }) : undefined}
-                style={{ ...bodyStyle, position: "absolute", left: 0, right: 0, top: 0,
-                  opacity: hidden ? 0 : 1, transform: [{ translateY: hidden ? 0 : -start * lineHeight }] }} />;
-            })}
+    <View ref={surface} testID="reading-surface" style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
+      onLayout={event => slide.resize(event.nativeEvent.layout.width)} {...gestures.handlers}>
+      <Animated.View testID="page-track" style={{ flex: 1, minHeight: 0, transform: [{ translateX: slide.x }] }}>
+        {scrolling ? <ScrollBody key={`${page}:${target.offset}:${target.charOffset}`} target={target}
+          onMove={position => { onActivity(); remember(position); }} save={saveScroll}
+          title={title} text={text} colors={c} bodyStyle={bodyStyle} last={last} next={next} fullscreen={fullscreen} setFraction={setScrollFraction} />
+        : <Pressable accessibilityRole="button" accessibilityLabel={last ? "全书完" : "点击正文下一页"}
+          onPress={event => gestures.click(event.nativeEvent)}
+          style={{ flex: 1, minHeight: 0, paddingHorizontal: 16, paddingTop: 10, paddingBottom: fullscreen ? 25 : 10 }}>
+          <View style={{ flex: 1, width: "100%", maxWidth: 820, alignSelf: "center", gap: 8 }} pointerEvents="none">
+            {!fullscreen && <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{title}</Text>}
+            <View onLayout={event => {
+              const size = event.nativeEvent.layout;
+              setViewport({ width: size.width, height: size.height });
+            }} style={{ flex: 1, minHeight: 0 }}>
+              <View style={{ height: rows * lineHeight, overflow: "hidden", opacity: ready ? 1 : 0 }}>
+                {(switching ? [shown, incoming] : [shown]).map(block => {
+                  const number = block.target.page;
+                  const hidden = number !== page;
+                  return <MeasuredText key={`${number}:${width}:${height}`} suppressHighlighting allowFontScaling={false}
+                    text={block.text} anchor={block.target.charOffset} lineHeight={lineHeight}
+                    accessibilityElementsHidden={hidden} importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
+                    aria-hidden={hidden}
+                    onLines={number === requested.page ? measured => setLayout({ page: number, ...measured }) : undefined}
+                    style={{ ...bodyStyle, position: "absolute", left: 0, right: 0, top: 0,
+                      opacity: hidden ? 0 : 1, transform: [{ translateY: hidden ? 0 : -start * lineHeight }] }} />;
+                })}
+              </View>
+              {height > 0 && !ready && lines > 0 && <Text style={{ color: c.foregroundMuted }}>请增大窗口高度或缩小字号。</Text>}
+            </View>
           </View>
-          {height > 0 && !ready && lines > 0 && <Text style={{ color: c.foregroundMuted }}>请增大窗口高度或缩小字号。</Text>}
-        </View>
-      </View>
-      {fullscreen && <FullscreenProgress page={page} total={book.pageCount} colors={c}
-        offset={last && ready ? 1 : (layout.starts[start] ?? 0) / Math.max(text.length, 1)} />}
-    </Pressable>}
+        </Pressable>}
+        {slide.sheet && <PagePreview key={slide.sheet.direction} sheet={slide.sheet}
+          style={bodyStyle} colors={c} lineHeight={lineHeight} scrolling={scrolling} />}
+      </Animated.View>
+      {fullscreen && <FullscreenProgress page={page} total={book.pageCount} colors={c} offset={fraction} />}
     </View>
     {!fullscreen && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderTopWidth: 1, borderColor: c.border }}>
       <Button colors={c} disabled={!ready || first} onPress={previous}>上一页</Button>
@@ -354,14 +409,13 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
   </View>;
 }
 
-function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, last, next, fullscreen, total }: {
+function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, last, next, fullscreen, setFraction }: {
   target: Position; onMove: (p: Position) => void; save: (p: Position) => void;
   text: string; title: string; colors: Colors; last: boolean; next: () => void;
-  fullscreen: boolean; total: number;
+  fullscreen: boolean; setFraction: (fraction: number) => void;
   bodyStyle: { fontFamily?: string; lineHeight: number; fontSize: number; color: string };
 }) {
   const ref = useRef<ScrollView>(null);
-  const [fraction, setFraction] = useState(target.offset);
   const layout = useRef({
     viewport: 0, content: 0, y: 0, offset: target.offset, charOffset: target.charOffset,
     textY: -1, textHeight: 0, starts: [] as number[],
@@ -391,7 +445,7 @@ function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, l
     if (fullscreen) setFraction(limit > 0 ? size.y / limit : last ? 1 : 0);
     ref.current?.scrollTo({ y: size.y, animated: false });
   };
-  return <><ScrollView ref={ref} style={{ flex: 1, marginBottom: fullscreen ? 25 : 0 }}
+  return <ScrollView ref={ref} style={{ flex: 1, marginBottom: fullscreen ? 25 : 0 }}
     showsVerticalScrollIndicator={!fullscreen} scrollEventThrottle={80}
     onLayout={e => { layout.current.viewport = e.nativeEvent.layout.height; restore(); }}
     onContentSizeChange={(_, height) => { layout.current.content = height; restore(); }}
@@ -422,7 +476,5 @@ function ScrollBody({ target, onMove, save, text, title, bodyStyle, colors: c, l
         onLines={lines => { layout.current.starts = lines.starts; restore(); }} />
       {!fullscreen && <Button colors={c} disabled={last} onPress={next}>{last ? "全书完" : "继续下一页 →"}</Button>}
     </View>
-  </ScrollView>
-    {fullscreen && <FullscreenProgress page={target.page} offset={fraction} total={total} colors={c} />}
-  </>;
+  </ScrollView>;
 }
