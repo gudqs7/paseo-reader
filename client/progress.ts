@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { browserStorage, watchReconnect } from "./web";
+import { watchReconnect } from "./web";
+import { localRecord } from "./device";
 import { bookSchema, preferencesSchema, type Book, type Position, type Preferences, type Progress } from "../shared/library";
 
 const entrySchema = z.object({
@@ -10,14 +11,13 @@ const entrySchema = z.object({
 });
 type Entry = z.infer<typeof entrySchema>;
 type Send = (input: Progress) => Promise<{ ok: boolean; book: Book }>;
-const storageKey = (host: string) => "novel-reader:v1:" + JSON.stringify(host);
 
 export function localPreferences(host: string) {
-  try { return preferencesSchema.parse(JSON.parse(browserStorage()?.getItem(storageKey(host) + ":prefs") ?? "{}")); }
+  try { return preferencesSchema.parse(JSON.parse(localRecord(host, "preferences")?.read() ?? "{}")); }
   catch { return preferencesSchema.parse({}); }
 }
 export function rememberPreferences(host: string, prefs: Preferences) {
-  try { browserStorage()?.setItem(storageKey(host) + ":prefs", JSON.stringify(prefs)); } catch { /* Session only. */ }
+  try { localRecord(host, "preferences")?.write(JSON.stringify(prefs)); } catch { /* Session only. */ }
 }
 
 // One sender per book across panels. Keep the newest turn even when an earlier
@@ -34,10 +34,10 @@ export function createProgressQueue(host: string, send: Send) {
   let unwatch: (() => void) | undefined;
   let revision = 0;
   let volatile = false;
+  const storage = localRecord(host, "progress");
   try {
-    const storage = browserStorage();
     volatile = !storage;
-    const saved = JSON.parse(storage?.getItem(storageKey(host)) ?? "[]");
+    const saved = JSON.parse(storage?.read() ?? "[]");
     for (const entry of entrySchema.array().parse(saved)) entries.set(entry.book.id, entry);
   } catch { volatile = true; }
 
@@ -75,8 +75,7 @@ export function createProgressQueue(host: string, send: Send) {
     if (stopped) return;
     entries.set(entry.book.id, entry);
     try {
-      const storage = browserStorage();
-      storage?.setItem(storageKey(host), JSON.stringify([...entries.values()]));
+      storage?.write(JSON.stringify([...entries.values()]));
       volatile = !storage;
     } catch { volatile = true; }
     revision++;

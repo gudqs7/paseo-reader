@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { Animated, Easing, Platform, Text, View, type TextStyle } from "react-native";
+import { Animated, Easing, PixelRatio, Platform, Text, View, type TextStyle } from "react-native";
 import type { Position } from "../shared/library";
 import { MeasuredText } from "./lines";
 import type { Colors } from "./ui";
@@ -11,108 +11,160 @@ export type Neighbor = {
   rows: number;
   anchor?: number;
 };
-type Sheet = { direction: Direction; content: Neighbor };
+type Sheet = {
+  direction: Direction;
+  content: Neighbor;
+  source: string;
+  width: number;
+  x: Animated.Value;
+};
+type Drag = {
+  sheet: Sheet;
+  ready: boolean;
+  committing: boolean;
+  onReady?: () => void;
+};
 
-// Only mount the exposed neighbour when dragging. Its placement and the
-// current page share a single transform, so the seam stays under the finger.
 export function usePageSlide(position: Position, neighbor: (direction: Direction) => Neighbor | undefined) {
-  const [x] = useState(() => new Animated.Value(0));
+  const key = `${position.page}:${position.offset}:${position.charOffset}`;
   const [sheet, setSheet] = useState<Sheet>();
-  const active = useRef<Sheet | undefined>(undefined);
+  const active = useRef<Drag | undefined>(undefined);
   const width = useRef(0);
   const held = useRef(0);
   const settling = useRef(false);
   const reset = () => {
-    settling.current = false;
+    const drag = active.current;
     active.current = undefined;
-    x.setValue(0);
+    settling.current = false;
+    held.current = 0;
+    drag?.sheet.x.stopAnimation();
     setSheet(undefined);
   };
+  useLayoutEffect(() => () => {
+    const drag = active.current;
+    active.current = undefined;
+    drag?.sheet.x.stopAnimation();
+  }, []);
+
+  // During a swipe the two layers share an offset. When the destination is
+  // laid out, put the reader back at zero *under* the stationary incoming
+  // page. Never drive the finished native animation back through the screen.
+  const landed = !!sheet && sheet.source !== key;
   useLayoutEffect(() => {
+    if (!sheet) return;
+    if (!landed) {
+      // A reverse key press can return to the source during the cover frame.
+      if (!active.current) reset();
+      return;
+    }
+    if (!active.current?.committing) { reset(); return; }
+    active.current = undefined;
+    settling.current = false;
     held.current = 0;
-    if (active.current) reset();
-    return () => x.stopAnimation();
-  }, [x, position.page, position.offset, position.charOffset]);
+    // Let the newly positioned text paint once before removing its cover.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => setSheet(old => old === sheet ? undefined : old));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sheet, landed]);
 
-  const translate = (dx: number) => x.setValue(Math.max(-width.current, Math.min(dx, width.current)));
-  // Mount the incoming page before moving the current one out of the way.
-  useLayoutEffect(() => {
-    if (sheet && sheet === active.current && !settling.current) translate(held.current);
-  }, [sheet]);
-
-  const move = (dx: number) => {
-    if (settling.current || !width.current) return;
-    held.current = dx;
-    if (!dx) {
-      if (active.current) x.setValue(0);
-      return;
-    }
-    const direction = dx < 0 ? 1 : -1;
-    if (active.current?.direction !== direction) {
-      const content = neighbor(direction);
-      if (!content) {
-        if (active.current) reset();
-        return;
-      }
-      active.current = { direction, content };
-      setSheet(active.current);
-      return;
-    }
-    translate(dx);
+  const translate = (layer: Sheet, dx: number) =>
+    layer.x.setValue(PixelRatio.roundToNearestPixel(Math.max(-layer.width, Math.min(dx, layer.width))));
+  const ready = (layer: Sheet) => {
+    const drag = active.current;
+    if (!drag || drag.sheet !== layer || drag.ready) return;
+    drag.ready = true;
+    translate(layer, held.current);
+    drag.onReady?.();
   };
-  // If a prefetched neighbour arrives under a stationary finger, reveal it
-  // at the held distance. Until then keep the current text fully visible.
+  const move = (dx: number) => {
+    if (settling.current) return;
+    held.current = dx;
+    if (!width.current) return;
+    const current = active.current;
+    const direction: Direction = dx < 0 ? 1 : -1;
+    if (!dx || current?.sheet.direction === direction) {
+      if (current?.ready) translate(current.sheet, dx);
+      return;
+    }
+    const content = neighbor(direction);
+    if (!content) {
+      if (current) { reset(); held.current = dx; }
+      return;
+    }
+    const layer = { direction, content, source: key, width: width.current, x: new Animated.Value(0) };
+    active.current = { sheet: layer, ready: false, committing: false };
+    setSheet(layer);
+  };
+  // A slow prefetch may finish while the finger is stationary.
   useLayoutEffect(() => {
     if (held.current && !active.current) move(held.current);
   });
+
   const finish = (dx: number, turn?: () => void) => {
-    held.current = 0;
     if (settling.current) return;
-    if (!active.current) { turn?.(); return; }
-    const destination = turn ? -active.current.direction * width.current : 0;
-    const remaining = Math.min(1, Math.abs(destination - dx) / width.current);
+    const drag = active.current;
+    if (!drag) { held.current = 0; turn?.(); return; }
+    if (!turn && !drag.ready) { reset(); return; }
     settling.current = true;
-    Animated.timing(x, {
-      toValue: destination, duration: Math.round(70 + 100 * remaining),
-      easing: Easing.out(Easing.cubic), useNativeDriver: Platform.OS !== "web",
-    }).start(({ finished }) => {
-      if (!finished) return;
-      // Keep the incoming text in view until Page confirms its layout.
-      if (turn) turn();
-      else reset();
-    });
+    const { sheet: layer } = drag;
+    const end = turn ? -layer.direction * layer.width : 0;
+    const remaining = Math.min(1, Math.abs(end - dx) / layer.width);
+    const run = () => {
+      Animated.timing(layer.x, {
+        toValue: end, duration: Math.round(70 + 100 * remaining),
+        easing: Easing.out(Easing.cubic), useNativeDriver: Platform.OS !== "web",
+      }).start(({ finished }) => {
+        if (active.current !== drag) return;
+        if (!finished || !turn) { reset(); return; }
+        // The native driver reports completion before copying its final
+        // offset back to JS. Don't re-render that layer with the old offset.
+        const commit = () => {
+          if (active.current !== drag) return;
+          drag.committing = true;
+          turn();
+        };
+        if (Platform.OS === "web") commit();
+        else requestAnimationFrame(commit);
+      });
+    };
+    if (drag.ready) run();
+    else drag.onReady = run;
   };
   const resize = (value: number) => {
-    if (value !== width.current) {
-      held.current = 0;
-      if (active.current) reset();
-    }
+    if (width.current && value !== width.current) reset();
     width.current = value;
+    if (held.current && !active.current) move(held.current);
   };
-  return { x, sheet, move, finish, resize, settling };
+  return { x: landed ? 0 : sheet?.x ?? 0, sheet, move, finish, resize, ready, settling };
 }
 
-export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling }: {
+export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, onReady }: {
   sheet: Sheet; style: TextStyle; lineHeight: number; colors: Colors; scrolling: boolean;
+  onReady: (sheet: Sheet) => void;
 }) {
   const { direction, content } = sheet;
   const [lastStart, setLastStart] = useState<number>();
   const start = content.line === "last" ? lastStart : content.line;
+  const [laidOut, setLaidOut] = useState(false);
+  useLayoutEffect(() => {
+    if (laidOut && start !== undefined) onReady(sheet);
+  }, [sheet, laidOut, start, onReady]);
   const clipHeight = content.rows * lineHeight;
-  return <View testID={direction === 1 ? "preview-next" : "preview-previous"}
+  return <Animated.View testID={direction === 1 ? "preview-next" : "preview-previous"}
     pointerEvents="none" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
-    style={{ position: "absolute", left: direction === 1 ? "100%" : "-100%", width: "100%", top: 0, bottom: 0,
-      backgroundColor: c.surface0, paddingTop: scrolling ? 12 : 10, paddingBottom: 25, paddingHorizontal: 16 }}>
+    style={{ position: "absolute", left: direction * sheet.width, width: sheet.width, top: 0, bottom: 0,
+      transform: [{ translateX: sheet.x }], backgroundColor: c.surface0,
+      paddingTop: scrolling ? 12 : 10, paddingBottom: 25, paddingHorizontal: 16 }}>
     <View style={{ width: "100%", maxWidth: 820, alignSelf: "center", overflow: "hidden",
       ...(scrolling ? { flex: 1 } : { height: clipHeight }) }}>
-      {scrolling ? <Text style={style}>{content.text}</Text> :
+      {scrolling ? <Text style={style} onLayout={() => setLaidOut(true)}>{content.text}</Text> :
         <MeasuredText text={content.text} anchor={content.anchor} lineHeight={lineHeight} allowFontScaling={false}
+          onLayout={() => setLaidOut(true)}
           onLines={content.line === "last" ? lines =>
             setLastStart(Math.floor((lines.starts.length - 1) / content.rows) * content.rows) : undefined}
           style={{ ...style, position: "absolute", left: 0, right: 0, top: 0,
             opacity: start === undefined ? 0 : 1, transform: [{ translateY: -(start ?? 0) * lineHeight }] }} />}
     </View>
-    <View style={{ position: "absolute", top: 0, bottom: 0, width: 1, backgroundColor: c.border,
-      ...(direction === 1 ? { left: 0 } : { right: 0 }) }} />
-  </View>;
+  </Animated.View>;
 }

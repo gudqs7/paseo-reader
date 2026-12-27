@@ -165,6 +165,164 @@ async function swipe(page, dx, dy) {
   await finger.release();
 }
 
+test("a horizontal drag stays continuous when the finger passes through diagonal angles", async t => {
+  const { page, open, click, state } = await setup(t, "斜向滑动", 390, 844, 6, true, {
+    preferences: { mode: "page", theme: "dark" },
+  });
+  await open();
+  await click("全屏");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(30);
+  const finger = await drag(page);
+  const track = page.getByTestId("page-track");
+  const x = async () => Math.round((await track.boundingBox()).x);
+  await finger.move(-76, -6);
+  await expect.poll(x).toBe(-76);
+  for (const [dx, dy] of [[-95, -90], [-117, -94], [-128, -129], [-145, -120]]) {
+    await finger.move(dx, dy);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.equal(await x(), dx);
+  }
+  const adjacent = page.getByTestId("preview-next");
+  assert.equal(await adjacent.evaluate(el => [...el.querySelectorAll("*")].some(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.width === 1 && rect.height > el.clientHeight / 2;
+  })), false);
+  await finger.release();
+  await expect.poll(() => state.turns.length).toBe(1);
+  await expect.poll(x).toBe(0);
+});
+
+test("a swipe cannot also trigger a tap, even with a synthetic click after release", async t => {
+  const { page, open, click, button, state } = await setup(t, "手势互斥", 390, 844, 6, false, {
+    touch: true, preferences: { mode: "page" },
+  });
+  await open();
+  await click("全屏");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(20);
+  const body = button("点击正文下一页");
+  const finger = await drag(page);
+  await finger.move(-118);
+  await expect(page.getByTestId("preview-next")).toBeInViewport();
+  await body.dispatchEvent("click");
+  await finger.release();
+  await body.dispatchEvent("click");
+  await expect.poll(() => state.turns.length).toBe(1);
+  const shown = await visibleText(page);
+  await page.waitForTimeout(550);
+  await body.evaluate(el => el.dispatchEvent(new PointerEvent("click", { bubbles: true, pointerType: "touch" })));
+  await page.waitForTimeout(300);
+  assert.equal(await visibleText(page), shown);
+  assert.equal(state.turns.length, 1);
+  await body.tap();
+  await expect.poll(() => state.turns.length).toBe(2);
+});
+
+test("fullscreen release never uncovers a blank or stale page, including chapter transitions", async t => {
+  const { page, open, click, state } = await setup(t, "连续翻页", 390, 844, 9, true, {
+    preferences: { mode: "page", theme: "mist" },
+  });
+  await open();
+  await click("全屏");
+  await expect.poll(async () => (await visibleText(page)).length).toBeGreaterThan(20);
+  const surface = page.getByTestId("reading-surface");
+  const track = page.getByTestId("page-track");
+  // Inspect the actual text layers at each paint. Checking the parent alone
+  // misses frames where a previous chapter's last screen is still measuring.
+  await surface.evaluate(root => {
+    const report = window.frameReport = { frames: 0, blank: 0, mismatched: 0, covered: 0, gaps: 0 };
+    function sample() {
+      const viewport = root.getBoundingClientRect();
+      const layer = selector => {
+        const node = root.querySelector(selector);
+        if (!node) return;
+        const bounds = node.getBoundingClientRect();
+        for (const text of node.querySelectorAll("*")) {
+          if (text.childElementCount || !text.textContent || getComputedStyle(text).position !== "absolute"
+            || !text.checkVisibility({ opacityProperty: true })) continue;
+          const rect = text.getBoundingClientRect();
+          const clip = text.parentElement.getBoundingClientRect();
+          if (Math.min(rect.bottom, clip.bottom) - Math.max(rect.top, clip.top) < 20) continue;
+          const line = Math.round((clip.top - rect.top) / parseFloat(getComputedStyle(text).lineHeight));
+          return { x: bounds.left - viewport.left, first: text.textContent.split("\n")[line] };
+        }
+      };
+      const main = layer('[data-testid="page-track"]');
+      const preview = layer('[data-testid^="preview-"]');
+      report.frames++;
+      if (!main && !preview) report.blank++;
+      if (main && preview && Math.abs(main.x) < 0.5 && Math.abs(preview.x) < 0.5) {
+        report.covered++;
+        if (main.first !== preview.first) report.mismatched++;
+      }
+      for (let x = 1; x < viewport.width; x += 12) {
+        if (![main, preview].some(p => p && p.x <= x + 0.5 && p.x + viewport.width >= x - 0.5)) {
+          report.gaps++;
+          break;
+        }
+      }
+      window.frameId = requestAnimationFrame(sample);
+    }
+    sample();
+  });
+  const seen = [await visibleText(page)];
+  for (const [index, direction] of [1, 1, 1, 1, -1, -1, -1, -1].entries()) {
+    const finger = await drag(page);
+    await finger.move(-direction * 80, 2);
+    await finger.move(-direction * 150, 13);
+    await finger.release();
+    await expect.poll(() => state.turns.length).toBe(index + 1);
+    await expect.poll(async () => (await track.boundingBox()).x).toBe(0);
+    await expect(page.locator('[data-testid^="preview-"]')).toHaveCount(0);
+    const text = await visibleText(page);
+    if (direction === 1) seen.push(text);
+    else {
+      seen.pop();
+      assert.equal(text, seen.at(-1));
+    }
+  }
+  const report = await page.evaluate(() => { cancelAnimationFrame(window.frameId); return window.frameReport; });
+  t.diagnostic(JSON.stringify(report));
+  assert.ok(report.frames > 40);
+  assert.ok(report.covered >= 8);
+  assert.equal(report.blank + report.gaps + report.mismatched, 0);
+});
+
+test("fullscreen direction reversal tracks the newly exposed page, including in scroll mode", async t => {
+  for (const mode of ["scroll", "page"]) {
+    const { page, open, click, button, state } = await setup(t, "转向" + mode, 390, 844, 9, true, {
+      preferences: { mode, theme: "dark" },
+    });
+    await open();
+    await click("目录");
+    await click("跳转章节 第4章 示例");
+    await expect(button("下一页")).toBeEnabled();
+    await click("全屏");
+    await expect(page.getByText("短章正文4", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("fullscreen-progress")).toHaveText("33.33%");
+    if (mode === "page") await expect.poll(() => visibleText(page)).toBe("短章正文4");
+    const finger = await drag(page);
+    const track = page.getByTestId("page-track");
+    const ahead = page.getByTestId("preview-next");
+    const back = page.getByTestId("preview-previous");
+    await finger.move(-135, 2);
+    await expect(ahead).toBeInViewport();
+    await expect(ahead).toHaveText("短章正文5");
+    await finger.move(-5, 7);
+    await finger.move(120, 10);
+    await expect(back).toBeInViewport();
+    await expect(back).toHaveText("短章正文3");
+    await expect(ahead).toHaveCount(0);
+    await expect.poll(async () => (await track.boundingBox()).x).toBe(120);
+    assert.equal(state.turns.length, 1);
+    await finger.release();
+    await expect.poll(() => state.turns.length).toBe(2);
+    await expect(back).toHaveCount(0);
+    await expect(page.getByText("短章正文3", { exact: true })).toBeVisible();
+    await expect.poll(async () => (await track.boundingBox()).x).toBe(0);
+    assert.deepEqual(state.turns.map(turn => turn.position.page), [3, 2]);
+  }
+});
+
 test("page follows the finger; rollback and cancellation never save, preview matches both directions", async t => {
   const { page, open, click, button, state } = await setup(t, "拖动预览", 390, 844, 6, true, {
     preferences: { mode: "page", theme: "sand" },
@@ -1137,6 +1295,12 @@ test("scroll default, theme changes, paged viewport, no passive saves, directory
 
 test("atomic TXT cache, offline restart, host isolation and reconnect after panel closes", async t => {
   const { page, state, book, button, click, open, start } = await setup(t, "离线");
+  await page.evaluate(() => {
+    window.persistenceRequests = 0;
+    Object.defineProperty(navigator, "storage", { configurable: true, value: {
+      async persist() { window.persistenceRequests++; throw new Error("denied"); },
+    } });
+  });
   const cache = button("阅读 离线").locator("..").getByRole("button", { name: "离线缓存 TXT" });
   state.fail = (name, input) => name === "library.txt" && input.start === 32;
   await cache.click();
@@ -1145,6 +1309,7 @@ test("atomic TXT cache, offline restart, host isolation and reconnect after pane
   state.fail = null;
   await cache.click();
   await expect(button("移除本机缓存")).toBeVisible();
+  assert.ok(await page.evaluate(() => window.persistenceRequests > 0));
   await open();
   await click("排版");
   await click("翻页");

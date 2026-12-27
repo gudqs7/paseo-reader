@@ -345,8 +345,8 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
   const surface = useRef<View>(null);
   const gestures = useReadingGestures({ fullscreen, scrolling, position: target, previous, next, toggle: toggleFullscreen,
     previewTap: () => turn(1, true), confirmTap, slide });
-  useLayoutEffect(() => bindReadingSurface(surface.current, scrolling, fullscreen, toggleFullscreen, gestures.secondTouch),
-    [scrolling, fullscreen, toggleFullscreen, gestures.secondTouch]);
+  useLayoutEffect(() => bindReadingSurface(surface.current, scrolling, fullscreen, toggleFullscreen, gestures.suppressClick),
+    [scrolling, fullscreen, toggleFullscreen, gestures.suppressClick]);
   const turns = useRef({ previous, next });
   useLayoutEffect(() => { turns.current = { previous, next }; });
   // Keep the same wheel gesture across re-renders, including sync updates
@@ -394,9 +394,9 @@ function Page({ book, colors: c, prefs, target: requested, title: heading, text:
             </View>
           </View>
         </Pressable>}
-        {slide.sheet && <PagePreview key={slide.sheet.direction} sheet={slide.sheet}
-          style={bodyStyle} colors={c} lineHeight={lineHeight} scrolling={scrolling} />}
       </Animated.View>
+      {slide.sheet && <PagePreview key={`${slide.sheet.source}:${slide.sheet.direction}`} sheet={slide.sheet}
+        style={bodyStyle} colors={c} lineHeight={lineHeight} scrolling={scrolling} onReady={slide.ready} />}
       {fullscreen && <FullscreenProgress page={page} total={book.pageCount} colors={c} offset={fraction} />}
     </View>
     {!fullscreen && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderTopWidth: 1, borderColor: c.border }}>

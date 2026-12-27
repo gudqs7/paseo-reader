@@ -1,14 +1,16 @@
 import { CHUNK_PAGES, type Book, type TxtChunk } from "../shared/library";
 import { Platform } from "react-native";
+import { deviceCache, hasDeviceFiles } from "./device";
+import { requestPersistentStorage } from "./web";
 
 type Chapter = NonNullable<TxtChunk["chapters"]>[number];
 type Cached = { book: Book; chapters: Chapter[] };
 type Download = (args: { id: string; start: number }) => Promise<TxtChunk>;
 
-// Native clients have no IndexedDB in the plugin runtime. Keep an explicit
-// session cache there rather than claiming the download survives a restart.
+// Use memory only when neither a native document store nor IndexedDB
+// is available. Completed downloads do not expire.
 const memory = new Map<string, { meta: Cached; chunks: TxtChunk["pages"][] }>();
-export const persistent = Platform.OS === "web" && typeof indexedDB !== "undefined";
+export const persistent = hasDeviceFiles || (Platform.OS === "web" && typeof indexedDB !== "undefined");
 let connection: Promise<IDBDatabase> | undefined;
 
 function database() {
@@ -46,6 +48,8 @@ function edit(db: IDBDatabase, action: (books: IDBObjectStore, chunks: IDBObject
 }
 
 export async function cachedBooks(host: string): Promise<Book[]> {
+  const device = deviceCache(host);
+  if (device) return device.list();
   if (!persistent) {
     return [...memory].filter(([key]) => key.startsWith(JSON.stringify(host) + "/")).map(([, value]) => value.meta.book);
   }
@@ -56,27 +60,37 @@ export async function cachedBooks(host: string): Promise<Book[]> {
 const keyOf = (host: string, id: string) => JSON.stringify(host) + "/" + id;
 
 export async function cacheTxt(host: string, book: Book, fetch: Download, progress: (percent: number) => void) {
+  if (book.format !== "TXT") throw new Error("目前仅支持缓存 TXT。");
+  if (persistent && !hasDeviceFiles) requestPersistentStorage();
+  const download = deviceCache(host)?.begin(book.id);
   const chunks: TxtChunk["pages"][] = [];
   let chapters: Chapter[] | undefined;
-  for (let start = 0; start < book.pageCount; start += CHUNK_PAGES) {
-    const part = await fetch({ id: book.id, start });
-    if (!start) chapters = part.chapters;
-    if (part.pages.length !== Math.min(CHUNK_PAGES, book.pageCount - start)) throw new Error("下载不完整，请重试。");
-    chunks.push(part.pages);
-    progress(Math.floor((start + part.pages.length) / book.pageCount * 100));
+  try {
+    for (let start = 0; start < book.pageCount; start += CHUNK_PAGES) {
+      const part = await fetch({ id: book.id, start });
+      if (!start) chapters = part.chapters;
+      if (part.pages.length !== Math.min(CHUNK_PAGES, book.pageCount - start)) throw new Error("下载不完整，请重试。");
+      if (download) download.write(start / CHUNK_PAGES, part.pages);
+      else chunks.push(part.pages);
+      progress(Math.floor((start + part.pages.length) / book.pageCount * 100));
+    }
+    if (!chapters?.length) throw new Error("缺少章节目录，请重试。");
+    const meta = { book, chapters };
+    if (download) download.publish(meta);
+    else if (!persistent) memory.set(keyOf(host, book.id), { meta, chunks });
+    else await edit(await database(), (books, pages) => {
+      books.put(meta, [host, book.id]);
+      chunks.forEach((part, index) => pages.put(part, [host, book.id, index]));
+    });
+  } catch (error) {
+    try { download?.abort(); } catch { /* Preserve the original download error. */ }
+    throw error;
   }
-  if (!chapters?.length) throw new Error("缺少章节目录，请重试。");
-  const meta = { book, chapters };
-  // Publish the index and all chunks together. A dropped connection or a quota
-  // failure cannot leave a partial book marked as available.
-  if (!persistent) memory.set(keyOf(host, book.id), { meta, chunks });
-  else await edit(await database(), (books, pages) => {
-    books.put(meta, [host, book.id]);
-    chunks.forEach((part, index) => pages.put(part, [host, book.id, index]));
-  });
 }
 
 export async function removeCached(host: string, id: string) {
+  const device = deviceCache(host);
+  if (device) return device.remove(id);
   if (!persistent) memory.delete(keyOf(host, id));
   else await edit(await database(), (books, pages) => {
     books.delete([host, id]);
@@ -86,6 +100,13 @@ export async function removeCached(host: string, id: string) {
 
 export async function cachedPage(host: string, id: string, page: number) {
   const index = Math.floor(page / CHUNK_PAGES);
+  const device = deviceCache(host);
+  if (device) {
+    const { meta, pages } = await device.read(id, index);
+    const part = pages?.[page % CHUNK_PAGES];
+    if (!part) throw new Error("离线缓存不可用，请连接主机后重新缓存。");
+    return { ...meta, page, ...part };
+  }
   const session = memory.get(keyOf(host, id));
   const [meta, pages]: [Cached | undefined, TxtChunk["pages"] | undefined] = persistent
     ? await Promise.all([

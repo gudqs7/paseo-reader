@@ -126,7 +126,10 @@ function Library({ theme, host, layout, queue }: PluginHostProps & { queue: Prog
       {queue.entry(book.id)?.conflict ? "进度冲突，请打开书籍选择位置" : "进度待同步"}
     </Text>}
     </View>)}
-    <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 20 }}>书架保存在主机上。缓存后可在本设备离线阅读 TXT，移除缓存不会删除主机上的书。不会上传到第三方。</Text>
+    <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 20 }}>
+      {persistent ? "已缓存的 TXT 保存在本机，不设过期时间。" : "当前客户端仅支持本次会话缓存。"}
+      移除缓存不会删除主机上的书。不会上传到第三方。
+    </Text>
   </ScrollView>;
 }
 

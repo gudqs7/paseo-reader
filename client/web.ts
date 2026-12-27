@@ -27,16 +27,15 @@ export function enterBrowserFullscreen(onLeave: () => void) {
   };
 }
 
-export function bindReadingSurface(view: unknown, scrolling: boolean, fullscreen: boolean, toggle: () => void, secondTouch: () => boolean) {
+export function bindReadingSurface(view: unknown, scrolling: boolean, fullscreen: boolean, toggle: () => void, suppressClick: () => boolean) {
   if (Platform.OS !== "web") return;
   const area = view as HTMLElement | null;
   if (!area?.addEventListener) return;
   const previous = area.style.touchAction;
   area.style.touchAction = scrolling ? "pan-y pinch-zoom" : fullscreen ? "pinch-zoom" : "manipulation";
-  // Suppress the browser's synthetic click/dblclick before the second tap
-  // replaces the surface. Otherwise it can land on the newly opened modal.
+  // Don't let a compatibility click follow a swipe or double tap.
   const touchEnd = (event: TouchEvent) => {
-    if (event.cancelable && secondTouch()) event.preventDefault();
+    if (event.cancelable && suppressClick()) event.preventDefault();
   };
   area.addEventListener("touchend", touchEnd, { passive: false });
   // Paged mouse clicks are handled together with the delayed single press.
@@ -102,6 +101,14 @@ export function watchReconnect(retry: () => void): () => void {
 export function browserStorage() {
   if (Platform.OS !== "web") return undefined;
   try { return globalThis.localStorage; } catch { return undefined; }
+}
+
+export function requestPersistentStorage() {
+  if (Platform.OS !== "web") return;
+  try {
+    // A denied persistence request still leaves ordinary IndexedDB usable.
+    void globalThis.navigator?.storage?.persist?.().catch(() => {});
+  } catch { /* A browser may restrict the storage API. */ }
 }
 
 // Locate actual wraps rather than estimating the number of characters per
