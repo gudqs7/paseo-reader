@@ -1,4 +1,4 @@
-import { CHUNK_PAGES, type Book, type TxtChunk } from "../shared/library";
+import { CHUNK_PAGES, normalizeChapterVolumes, type Book, type TxtChunk } from "../shared/library";
 import { Platform } from "react-native";
 import { deviceCache, hasDeviceFiles } from "./device";
 import { requestPersistentStorage } from "./web";
@@ -107,9 +107,15 @@ export async function cachedPage(host: string, id: string, page: number) {
     const { meta, pages } = await device.read(id, index);
     const part = pages?.[page % CHUNK_PAGES];
     if (!part) throw new Error("离线缓存不可用，请连接主机后重新缓存。");
-    const chapter = meta.chapters.find(item => item.page === page);
+    const chunkStart = index * CHUNK_PAGES;
+    const chapters = normalizeChapterVolumes(meta.chapters, chapter => {
+      const offset = chapter.page - chunkStart;
+      const pageText = offset >= 0 && offset < (pages?.length ?? 0) ? pages?.[offset]?.text : undefined;
+      return pageText === undefined ? undefined : pageText === chapter.title;
+    });
+    const chapter = chapters.find(item => item.page === page);
     return { ...meta, page, ...part, ...(chapter?.volume ? { volume: chapter.volume } : {}),
-      chapterStart: !!chapter, chapters: meta.chapters };
+      chapterStart: !!chapter && !chapter.isVolume, chapters };
   }
   const session = memory.get(keyOf(host, id));
   const [meta, pages]: [Cached | undefined, TxtChunk["pages"] | undefined] = persistent
@@ -119,8 +125,14 @@ export async function cachedPage(host: string, id: string, page: number) {
     ]) : [session?.meta, session?.chunks[index]];
   const part = pages?.[page % CHUNK_PAGES];
   if (!meta || !part) throw new Error("离线缓存不可用，请连接主机后重新缓存。");
-  const chapter = meta.chapters.find(item => item.page === page);
-  const chapterStart = !!chapter;
+  const chunkStart = index * CHUNK_PAGES;
+  const chapters = normalizeChapterVolumes(meta.chapters, chapter => {
+    const offset = chapter.page - chunkStart;
+    const pageText = offset >= 0 && offset < (pages?.length ?? 0) ? pages?.[offset]?.text : undefined;
+    return pageText === undefined ? undefined : pageText === chapter.title;
+  });
+  const chapter = chapters.find(item => item.page === page);
+  const chapterStart = !!chapter && !chapter.isVolume;
   return { ...meta, page, ...part, ...(chapter?.volume ? { volume: chapter.volume } : {}),
-    chapterStart, chapters: meta.chapters };
+    chapterStart, chapters };
 }

@@ -136,3 +136,52 @@ test("native documents retain TXT, preferences and unsynced position after a col
   assert.equal((await load().cachedPage("other", book.id, 34)).text, "34" + text);
   await assert.rejects(c.removeCached(host, "../other"));
 });
+
+test("legacy cached chapters gain volume groups without changing page positions", async t => {
+  const sandbox = await mkdtemp(join(tmpdir(), "reader-volume-"));
+  const bundle = join(sandbox, "legacy.cjs");
+  const original = globalThis.expo;
+  t.after(async () => {
+    globalThis.expo = original;
+    delete require.cache[bundle];
+    await rm(sandbox, { recursive: true, force: true });
+  });
+  await build({
+    stdin: { contents: 'export * from "./client/cache"; export * from "./shared/library";', resolveDir: process.cwd() },
+    bundle: true, format: "cjs", platform: "node", outfile: bundle,
+    plugins: [{ name: "native", setup(b) {
+      b.onResolve({ filter: /^react-native$/ }, () => ({ path: "ios", namespace: "rn" }));
+      b.onLoad({ filter: /.*/, namespace: "rn" }, () => ({ contents:
+        'export const Platform={OS:"ios"}, AppState={addEventListener:()=>({remove(){}})};' }));
+    } }],
+  });
+  globalThis.expo = undefined;
+  const api = require(bundle);
+  const host = "legacy-host";
+  const book = {
+    id: "cd".repeat(12), title: "旧缓存", author: "", filename: "旧缓存.txt", format: "TXT", encoding: "UTF-8",
+    addedAt: 1, lastReadAt: 0, position: { page: 0, offset: 0 }, pageCount: 3, chapterCount: 3,
+  };
+  const titles = ["第二十四篇 陨落的最强者", "第1章 地图", "第2章 舟"];
+  const chapters = titles.map((title, page) => ({ title, page }));
+  const pages = titles.map((title, page) => ({ title, text: page ? title.slice(0, 4) + "正文" : title }));
+  await api.cacheTxt(host, book, async () => ({ chapters, pages }), () => {});
+  const volumePage = await api.cachedPage(host, book.id, 0);
+  assert.equal(volumePage.chapterStart, false);
+  assert.equal(volumePage.volume, "第二十四篇 陨落的最强者");
+  assert.equal(volumePage.chapters[0].isVolume, true);
+  assert.equal(volumePage.chapters[1].volume, "第二十四篇 陨落的最强者");
+  assert.equal(volumePage.chapters[2].volume, "第二十四篇 陨落的最强者");
+  const chapterPage = await api.cachedPage(host, book.id, 1);
+  assert.equal(chapterPage.chapterStart, true);
+  assert.equal(chapterPage.volume, "第二十四篇 陨落的最强者");
+  assert.equal(chapterPage.chapters[1].isVolume, undefined);
+  const serverStyle = api.normalizeChapterVolumes(
+    [{ title: "第1章 大章", page: 0 }, { title: "第2章 正文", page: 1 }],
+    chapter => chapter.page === 0,
+  );
+  assert.equal(serverStyle[0].isVolume, true);
+  assert.equal(serverStyle[0].volume, "第1章 大章");
+  assert.equal(serverStyle[1].volume, "第1章 大章");
+  assert.equal(serverStyle[1].isVolume, undefined);
+});

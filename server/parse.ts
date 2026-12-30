@@ -4,7 +4,7 @@ import { XMLParser } from "fast-xml-parser";
 import path from "node:path";
 
 export type Page = { title: string; text: string };
-export type Chapter = { title: string; page: number; volume?: string };
+export type Chapter = { title: string; page: number; volume?: string; isVolume?: boolean };
 export type ParsedBook = { title: string; author: string; encoding: string; pages: Page[]; chapters: Chapter[] };
 const MAX_TEXT = 30_000_000;
 const PAGE_SIZE = 2200;

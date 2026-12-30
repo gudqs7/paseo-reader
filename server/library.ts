@@ -3,7 +3,8 @@ import path from "node:path";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { CHUNK_PAGES, MAX_BOOK_BYTES, bookSchema, preferencesSchema, type Book, type Progress, type Preferences } from "../shared/library";
+import { CHUNK_PAGES, MAX_BOOK_BYTES, bookSchema, normalizeChapterVolumes, preferencesSchema,
+  type Book, type Progress, type Preferences } from "../shared/library";
 import { parseTxt, parseEpub, type ParsedBook } from "./parse";
 
 const dataDir = path.join(process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"), "plugin-data", "novel-reader");
@@ -107,7 +108,14 @@ async function readBook(id: string, number: number) {
   if (number >= book.pageCount) throw new Error("已经到最后一页了。");
   let parsed = cache.get(id);
   if (!parsed) {
-    try { parsed = JSON.parse(await fs.readFile(path.join(dataDir, "books", `${id}.json`), "utf8")) as ParsedBook; }
+    try {
+      const loaded = JSON.parse(await fs.readFile(path.join(dataDir, "books", `${id}.json`), "utf8")) as ParsedBook;
+      parsed = {
+        ...loaded,
+        chapters: normalizeChapterVolumes(loaded.chapters,
+          chapter => loaded.pages[chapter.page]?.text === chapter.title),
+      };
+    }
     catch { throw new Error("正文缓存无法读取，请检查本地小说数据文件。"); }
     if (cache.size >= 3) cache.delete(cache.keys().next().value!);
     cache.set(id, parsed);
@@ -118,8 +126,9 @@ async function readBook(id: string, number: number) {
 export async function page({ id, page: number }: { id: string; page: number }) {
   const { book, parsed } = await readBook(id, number);
   const chapter = parsed.chapters.find(item => item.page === number);
-  const chapterStart = parsed.chapters[0]?.page === number
-    || parsed.chapters.some((item, index) => index > 0 && item.page === number && parsed.chapters[index - 1].page !== number);
+  const chapterStart = !chapter?.isVolume && (parsed.chapters[0]?.page === number
+    || parsed.chapters.some((item, index) => index > 0 && !item.isVolume && item.page === number
+      && parsed.chapters[index - 1].page !== number));
   return { book, page: number, ...parsed.pages[number], ...(chapter?.volume ? { volume: chapter.volume } : {}),
     chapterStart, chapters: parsed.chapters };
 }

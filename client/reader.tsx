@@ -29,7 +29,7 @@ const themes = {
 
 type Target = Position & { save?: boolean; tentative?: boolean };
 type Block = { text: string; title: string; volume?: string; chapterStart: boolean;
-  chapters: { title: string; page: number; volume?: string }[] };
+  chapters: { title: string; page: number; volume?: string; isVolume?: boolean }[] };
 
 function bodyText(format: Book["format"], block: Block) {
   return format === "EPUB" && block.text.startsWith(block.title + "\n")
@@ -44,11 +44,13 @@ function chapterAt(block: Block, page: number) {
 
 function pageTitle(_book: Book, block: Block, page: number, target: Position) {
   const chapter = chapterAt(block, page);
+  if (chapter?.isVolume) return "";
   return chapter?.page === page && target.offset === 0 && target.charOffset === undefined ? chapter.title : block.title;
 }
 
 function pageVolume(_book: Book, block: Block, page: number) {
-  return chapterAt(block, page)?.volume;
+  const chapter = chapterAt(block, page);
+  return chapter?.isVolume ? undefined : chapter?.volume;
 }
 
 // Brief network activity shouldn't change the header on every tap.
@@ -475,8 +477,8 @@ function Page({ book, colors: c, prefs, target: requested, pageChapterStart, tit
           style={{ flex: 1, minHeight: 0, paddingHorizontal: 16, paddingTop: 10, paddingBottom: fullscreen ? fullscreenBottom : 10 }}>
           <View style={{ flex: 1, width: "100%", maxWidth: readingWidth(spread), alignSelf: "center", gap: 8 }} pointerEvents="none">
             {!fullscreen && <View aria-label="当前章节" testID="reader-title" style={{ flexDirection: "row", gap: 4 }}>
-              {shown.volume && <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{shown.volume + " · "}</Text>}
-              <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{shown.title}</Text>
+              {shown.volume && <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{shown.title ? shown.volume + " · " : shown.volume}</Text>}
+              {!!shown.title && <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{shown.title}</Text>}
             </View>}
             <View onLayout={event => {
               const size = event.nativeEvent.layout;
@@ -582,7 +584,7 @@ function ScrollBody({ target, onMove, save, text, title, volume, indent, bodySty
       style={{ paddingHorizontal: 16, paddingVertical: 12, maxWidth: 852, width: "100%", alignSelf: "center", gap: 12 }}>
       {!fullscreen && <>
         {volume && <Text style={{ color: c.foregroundMuted, fontSize: bodyStyle.fontSize, fontWeight: "600", fontFamily: bodyStyle.fontFamily }}>{volume}</Text>}
-        <Text style={{ color: c.foreground, fontSize: bodyStyle.fontSize + 3, fontWeight: "600", fontFamily: bodyStyle.fontFamily }}>{title}</Text>
+        {!!title && <Text style={{ color: c.foreground, fontSize: bodyStyle.fontSize + 3, fontWeight: "600", fontFamily: bodyStyle.fontFamily }}>{title}</Text>}
       </>}
       <MeasuredText key={key} selectable={!fullscreen} style={bodyStyle} text={text} anchor={target.charOffset} indent={indent} lineHeight={bodyStyle.lineHeight}
         onLayout={e => {

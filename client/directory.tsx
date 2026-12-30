@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { View, Text, Pressable, ScrollView } from "react-native";
 import { Field, type Colors } from "./ui";
 
-type Chapter = { title: string; page: number; volume?: string };
+type Chapter = { title: string; page: number; volume?: string; isVolume?: boolean };
 const ROW = 64;
 
 export function ChapterDirectory({ chapters, page, colors: c, onSelect }: {
@@ -18,9 +18,9 @@ export function ChapterDirectory({ chapters, page, colors: c, onSelect }: {
     if (chapters[i].page <= page) { current = chapters[i]; break; }
   }
   const search = filter.trim().toLowerCase();
-  const matches = chapters.filter(chapter => !search
+  const matches = chapters.filter(chapter => !chapter.isVolume && (!search
     || chapter.title.toLowerCase().includes(search)
-    || chapter.volume?.toLowerCase().includes(search));
+    || chapter.volume?.toLowerCase().includes(search)));
   // Keep every group's header searchable while hiding unrelated sections.
   const rows: (Chapter | { title: string; page?: undefined; volume: string })[] = [];
   let volume: string | undefined;

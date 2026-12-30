@@ -14,9 +14,32 @@ export const positionSchema = z.object({
   charOffset: z.number().int().nonnegative().optional(),
 });
 export const chapterSchema = z.object({
-  title: z.string(), page: z.number().int().nonnegative(), volume: z.string().optional(),
+  title: z.string(), page: z.number().int().nonnegative(), volume: z.string().optional(), isVolume: z.boolean().optional(),
 });
 export type Chapter = z.infer<typeof chapterSchema>;
+const legacyVolumeTitle = /^(?:第[零〇一二三四五六七八九十百千万两\d０-９]+[篇卷部集]|卷[零〇一二三四五六七八九十百千万两\d０-９]+)/;
+
+// Older imports stored a volume heading as a normal chapter (its page text
+// equals its title). Upgrade those records in memory without changing page
+// numbers or progress. A page-text check is authoritative when available;
+// cached books may only have chapter titles and use the conservative pattern.
+export function normalizeChapterVolumes(
+  chapters: Chapter[],
+  isVolumePage?: (chapter: Chapter, index: number) => boolean | undefined,
+): Chapter[] {
+  if (!chapters.length || chapters.some(chapter => chapter.volume || chapter.isVolume)) return chapters;
+  let volume: string | undefined;
+  return chapters.map((chapter, index) => {
+    const marker = isVolumePage?.(chapter, index);
+    const volumeEntry = index + 1 < chapters.length &&
+      (marker === undefined ? legacyVolumeTitle.test(chapter.title) : marker);
+    if (volumeEntry) {
+      volume = chapter.title;
+      return { ...chapter, volume, isVolume: true };
+    }
+    return volume ? { ...chapter, volume } : chapter;
+  });
+}
 export const preferencesSchema = z.object({
   fontSize: z.number().int().min(16).max(32).default(22),
   lineHeight: z.number().min(1.4).max(2.4).default(1.9),
