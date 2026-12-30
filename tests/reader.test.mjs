@@ -2022,6 +2022,42 @@ test("adjacent chapter headings form a volume tree and prefix both chapter title
   await expect(page.getByRole("button", { name: /点击正文下一页|全书完/ })).toContainText("第3章 再会");
 });
 
+test("collapsing a volume keeps the directory scroll position", async t => {
+  const raw = [];
+  for (let volume = 1; volume <= 12; volume++) {
+    raw.push(`第${volume}卷 卷${volume}`);
+    for (let chapter = 1; chapter <= 20; chapter++) {
+      raw.push(`第${chapter}章 章${volume}-${chapter}`);
+      raw.push(`正文内容：${volume}-${chapter}。`);
+    }
+  }
+  const { page, button, click, open } = await setup(t, "大章滚动", 390, 780, 0, false, {
+    raw: raw.join("\n"), preferences: { mode: "page" },
+  });
+  await open();
+  await click("目录");
+  await page.getByLabel("搜索章节").fill("第1章 章8-1");
+  await click("跳转章节 第1章 章8-1");
+  await click("目录");
+  const scroll = page.getByTestId("directory-scroll");
+  const scrollTop = () => scroll.evaluate(el => el.scrollTop);
+  const collapse = button("折叠大章 第8卷 卷8");
+  await expect(collapse).toBeVisible();
+  await expect.poll(scrollTop).toBeGreaterThan(0);
+  const before = await scrollTop();
+  await collapse.click();
+  await expect(button("展开大章 第8卷 卷8")).toBeVisible();
+  assert.equal(await scrollTop(), before);
+  await button("展开大章 第8卷 卷8").click();
+  await expect(button("折叠大章 第8卷 卷8")).toBeVisible();
+  assert.equal(await scrollTop(), before);
+  await scroll.evaluate(el => { el.scrollTop = 0; });
+  await click("目录");
+  await click("目录");
+  await expect.poll(scrollTop).toBeGreaterThan(0);
+  await expect(button("跳转章节 第1章 章8-1")).toBeInViewport();
+});
+
 test("chapter first lines are indented visually without changing progress offsets", async t => {
   const { page, button, click, open, state, book } = await setup(t, "章首缩进", 390, 780, 0, false, {
     raw: "第一章 初见\n" + Array.from({ length: 30 }, (_, i) => "正文第" + (i + 1) + "行。").join("\n"),

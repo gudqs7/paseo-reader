@@ -43,7 +43,9 @@ export function ChapterDirectory({ chapters, page, colors: c, onSelect }: {
     const target = Math.max(0, Math.min((index + 0.5) * ROW - height / 2, rows.length * ROW - height));
     setTop(Math.floor(target / ROW));
     scroll.current?.scrollTo({ y: target, animated: false });
-  }, [height, index, rows.length, search]);
+    // Only opening the directory or changing the search repositions the list.
+    // Collapsing/expanding changes rows.length and index but must keep scroll.
+  }, [height, search]);
   // Keep a small buffer around the visible rows for multi-thousand chapter books.
   const first = rows.length <= 100 ? 0 : Math.min(rows.length, Math.max(0, top - 12));
   const end = rows.length <= 100 ? rows.length : Math.min(rows.length, top + Math.ceil(height / ROW) + 13);
@@ -51,7 +53,7 @@ export function ChapterDirectory({ chapters, page, colors: c, onSelect }: {
     <View style={{ flexDirection: "row" }}>
       <Field colors={c} label="搜索章节" placeholder="搜索章节" value={filter} onChangeText={setFilter} />
     </View>
-    <ScrollView ref={scroll} style={{ flex: 1 }} onLayout={event => setHeight(event.nativeEvent.layout.height)}
+    <ScrollView ref={scroll} testID="directory-scroll" style={{ flex: 1 }} onLayout={event => setHeight(event.nativeEvent.layout.height)}
       scrollEventThrottle={16} onScroll={event => setTop(Math.max(0, Math.floor(event.nativeEvent.contentOffset.y / ROW)))}>
       {rows.length === 0 && <Text style={{ color: c.foregroundMuted, padding: 12 }}>没有匹配的章节</Text>}
       <View style={{ height: first * ROW }} />
