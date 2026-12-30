@@ -4,7 +4,7 @@ import { deviceCache, hasDeviceFiles } from "./device";
 import { requestPersistentStorage } from "./web";
 
 type Chapter = NonNullable<TxtChunk["chapters"]>[number];
-type Cached = { book: Book; chapters: Chapter[] };
+type Cached = { book: Book; chapters: Chapter[]; version?: 2 };
 type Download = (args: { id: string; start: number }) => Promise<TxtChunk>;
 
 // Use memory only when neither a native document store nor IndexedDB
@@ -75,7 +75,9 @@ export async function cacheTxt(host: string, book: Book, fetch: Download, progre
       progress(Math.floor((start + part.pages.length) / book.pageCount * 100));
     }
     if (!chapters?.length) throw new Error("缺少章节目录，请重试。");
-    const meta = { book, chapters };
+    // Cached files written before volume support retain flat chapters; the
+    // reader derives a conservative fallback for those older records.
+    const meta: Cached = { book, chapters, version: 2 };
     if (download) download.publish(meta);
     else if (!persistent) memory.set(keyOf(host, book.id), { meta, chunks });
     else await edit(await database(), (books, pages) => {
@@ -105,7 +107,9 @@ export async function cachedPage(host: string, id: string, page: number) {
     const { meta, pages } = await device.read(id, index);
     const part = pages?.[page % CHUNK_PAGES];
     if (!part) throw new Error("离线缓存不可用，请连接主机后重新缓存。");
-    return { ...meta, page, ...part };
+    const chapter = meta.chapters.find(item => item.page === page);
+    return { ...meta, page, ...part, ...(chapter?.volume ? { volume: chapter.volume } : {}),
+      chapterStart: !!chapter, chapters: meta.chapters };
   }
   const session = memory.get(keyOf(host, id));
   const [meta, pages]: [Cached | undefined, TxtChunk["pages"] | undefined] = persistent
@@ -115,5 +119,8 @@ export async function cachedPage(host: string, id: string, page: number) {
     ]) : [session?.meta, session?.chunks[index]];
   const part = pages?.[page % CHUNK_PAGES];
   if (!meta || !part) throw new Error("离线缓存不可用，请连接主机后重新缓存。");
-  return { ...meta, page, ...part };
+  const chapter = meta.chapters.find(item => item.page === page);
+  const chapterStart = !!chapter;
+  return { ...meta, page, ...part, ...(chapter?.volume ? { volume: chapter.volume } : {}),
+    chapterStart, chapters: meta.chapters };
 }

@@ -1,33 +1,53 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
-import type { GestureResponderEvent } from "react-native";
+import type { GestureResponderEvent, View } from "react-native";
 import type { Position } from "../shared/library";
 import type { Direction, usePageSlide } from "./slide";
 
 const DOUBLE_TAP_MS = 270;
 const SHOW_TAP_MS = 65;
-const TAP_SLOP = 12;
-const SWIPE_DISTANCE = 42;
+export const TAP_SLOP = 7;
+const SETTINGS_RADIUS = 44;
+const REVERSE_DISTANCE = 6;
+export const FULLSCREEN_HOLD_MS = 500;
 type Point = { pageX: number; pageY: number };
-type Contact = Point & { started: number; moved: boolean; second: boolean; axis?: "x" | "y"; heldX?: number };
+type Contact = Point & { started: number; moved: boolean; second: boolean; axis?: "x" | "y"; heldX?: number;
+  extreme: number; intent?: Direction };
 const close = (a: Point, b: Point, distance: number) =>
   Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY) <= distance;
 
-// Select an axis once the direction is clear. Natural vertical drift must
-// not make a partially exposed page snap back and reappear mid-gesture.
-function lockAxis(contact: Contact, dx: number, dy: number) {
-  if (!contact.axis) {
-    if (Math.abs(dx) > Math.abs(dy) * 1.2) contact.axis = "x";
-    else if (Math.abs(dy) > Math.abs(dx) * 1.2) contact.axis = "y";
-  }
-  return contact.axis;
+function trackMovement(contact: Contact, dx: number, dy: number, scrolling: boolean) {
+  contact.axis ??= Math.abs(dy) > Math.abs(dx) * 1.2 ? "y" : "x";
+  // An upward stroke can curve into either preview. Keep nearly vertical
+  // swipes going forward until a clear lateral component appears.
+  const diagonal = !scrolling && (dy < 0 || (dx > 0 && dy > 0));
+  if (diagonal && Math.abs(dx) * 3 >= Math.abs(dy)) contact.axis = "x";
+  // Keep the preview at dx, but measure intent along the whole diagonal.
+  // Easing off one axis while still moving outward isn't a reversal.
+  const delta = contact.axis === "y" ? dy : diagonal ? Math.sign(dx) * Math.hypot(dx, dy) : dx;
+  // Follow the latest deliberate movement, ignoring small lift-off jitter.
+  // Track the extremum so several slow one-pixel moves also count as a reversal.
+  const change = delta - contact.extreme;
+  if (!contact.intent || Math.abs(change) >= REVERSE_DISTANCE) contact.intent = change < 0 ? 1 : -1;
+  if (change * contact.intent < 0) contact.extreme = delta;
+  return delta;
 }
 
-export function useReadingGestures({ fullscreen, scrolling, position, toggle, next, previous, blocked, previewTap, confirmTap, slide }: {
+export function useReadingGestures({ fullscreen, scrolling, position, toggle, openSettings, next, previous, blocked, previewTap, confirmTap, slide }: {
+  openSettings: () => void;
   fullscreen: boolean; scrolling: boolean; position: Position & { tentative?: boolean };
   toggle: () => void; next: () => boolean; previous: () => boolean; blocked: boolean;
   previewTap: () => void; confirmTap: () => void; slide: ReturnType<typeof usePageSlide>;
 }) {
   const touch = useRef<Contact | null>(null);
+  const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelHold = () => clearTimeout(hold.current);
+  useLayoutEffect(() => cancelHold, []);
+  const center = useRef<Point | null>(null);
+  const measureSurface = (view: View | null) => {
+    view?.measure((_x, _y, width, height, pageX, pageY) => {
+      center.current = { pageX: pageX + width / 2, pageY: pageY + height / 2 };
+    });
+  };
   const swipes = useRef<Direction[]>([]);
   const pending = useRef<(Point & { time: number; timer: ReturnType<typeof setTimeout>;
     preview?: ReturnType<typeof setTimeout> }) | null>(null);
@@ -71,19 +91,27 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
   const isSecond = (point: Point) => !!pending.current &&
     Date.now() - pending.current.time <= DOUBLE_TAP_MS && close(pending.current, point, 36);
   const tap = ({ pageX, pageY }: Point) => {
+    const settings = center.current && close(center.current, { pageX, pageY }, SETTINGS_RADIUS);
+    if (fullscreen) {
+      if (settings) openSettings();
+      else if (!scrolling && !busy()) next();
+      return;
+    }
     const second = isSecond({ pageX, pageY });
     cancelTap();
     if (second) { toggle(); return; }
     // Show the new text quickly, but keep the saved position untouched
     // until we know the tap wasn't the first half of a double tap.
-    const preview = scrolling ? undefined : setTimeout(previewTap, SHOW_TAP_MS);
+    const preview = scrolling || settings ? undefined : setTimeout(previewTap, SHOW_TAP_MS);
     const timer = setTimeout(() => {
       pending.current = null;
-      if (!scrolling) confirmTap();
+      if (settings) openSettings();
+      else if (!scrolling) confirmTap();
     }, DOUBLE_TAP_MS);
     pending.current = { pageX, pageY, timer, preview, time: Date.now() };
   };
   const cancelTouch = () => {
+    cancelHold();
     cancelTap();
     confirmTap();
     slide.finish();
@@ -91,38 +119,45 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
     ignoreClickUntil.current = Date.now() + 500;
   };
   const onTouchStart = ({ nativeEvent: event }: GestureResponderEvent) => {
+    cancelHold();
     if (event.touches.length !== 1) { cancelTouch(); return; }
     if (fullscreen) slide.interrupt();
     const point = event.touches[0];
     const second = isSecond(point);
     if (pending.current && !second) confirmTap();
     cancelTap();
-    touch.current = { pageX: point.pageX, pageY: point.pageY, started: Date.now(), moved: false, second };
+    touch.current = { pageX: point.pageX, pageY: point.pageY, started: Date.now(), moved: false, second, extreme: 0 };
+    hold.current = setTimeout(() => {
+      touch.current = null;
+      toggle();
+    }, FULLSCREEN_HOLD_MS);
   };
   const onTouchMove = ({ nativeEvent: event }: GestureResponderEvent) => {
     if (event.touches.length !== 1) { cancelTouch(); return; }
     const start = touch.current;
     const point = event.touches[0];
     if (!start || (!start.moved && close(start, point, TAP_SLOP))) return;
+    if (!start.moved) cancelHold();
     start.moved = true;
     if (fullscreen) {
       const dx = point.pageX - start.pageX;
       const dy = point.pageY - start.pageY;
-      if (lockAxis(start, dx, dy) === "x") {
+      trackMovement(start, dx, dy, scrolling);
+      if (start.axis === "x") {
         if (busy() || swipes.current.length) start.heldX = dx;
         else slide.move(dx);
       }
     }
   };
   const onTouchEnd = ({ nativeEvent: event }: GestureResponderEvent) => {
+    cancelHold();
     const start = touch.current;
     const end = event.changedTouches[0];
     touch.current = null;
     ignoreClickUntil.current = Date.now() + 500;
     if (!start || !end || event.touches.length) { cancelTouch(); return; }
     if (!start.moved && close(start, end, TAP_SLOP)) {
-      if (Date.now() - start.started > 400) { confirmTap(); return; }
-      if (start.second) toggle();
+      if (start.second || Date.now() - start.started >= FULLSCREEN_HOLD_MS) toggle();
       else tap(end);
       return;
     }
@@ -131,18 +166,25 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
     const dx = end.pageX - start.pageX;
     const dy = end.pageY - start.pageY;
     // Let a vertical drag keep its ordinary meaning inside ScrollView.
-    const axis = lockAxis(start, dx, dy);
+    const delta = trackMovement(start, dx, dy, scrolling);
+    const axis = start.axis;
+    if (scrolling && axis === "y") return;
+    const direction = delta < 0 ? 1 : -1;
+    // Count diagonal travel toward the tap threshold, but don't let drift
+    // on the other axis turn a page after the finger returns to the origin.
+    const travel = Math.min(Math.hypot(dx, dy), Math.SQRT2 * Math.abs(delta));
+    const commit = travel > TAP_SLOP && start.intent === direction;
     if (busy() || swipes.current.length) {
-      const delta = axis === "x" ? dx : !scrolling && axis === "y" ? dy : 0;
-      if (Math.abs(delta) >= SWIPE_DISTANCE) swipes.current.push(delta < 0 ? 1 : -1);
+      if (commit) swipes.current.push(direction);
       return;
     }
+    const turn = commit ? direction === 1 ? next : previous : undefined;
     if (axis === "x") {
       slide.move(dx);
-      slide.finish(Math.abs(dx) >= SWIPE_DISTANCE ? dx < 0 ? next : previous : undefined);
+      slide.finish(turn);
     } else {
       slide.finish();
-      if (!scrolling && axis === "y" && Math.abs(dy) >= SWIPE_DISTANCE) (dy < 0 ? next : previous)();
+      turn?.();
     }
   };
   const click = (point: Point & { pointerType?: string; changedTouches?: ArrayLike<unknown> }) => {
@@ -156,6 +198,7 @@ export function useReadingGestures({ fullscreen, scrolling, position, toggle, ne
   return {
     handlers: { onTouchStart, onTouchMove, onTouchEnd, onTouchCancel: cancelTouch },
     suppressClick,
+    measureSurface,
     click,
   };
 }

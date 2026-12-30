@@ -4,7 +4,8 @@ import { XMLParser } from "fast-xml-parser";
 import path from "node:path";
 
 export type Page = { title: string; text: string };
-export type ParsedBook = { title: string; author: string; encoding: string; pages: Page[]; chapters: { title: string; page: number }[] };
+export type Chapter = { title: string; page: number; volume?: string };
+export type ParsedBook = { title: string; author: string; encoding: string; pages: Page[]; chapters: Chapter[] };
 const MAX_TEXT = 30_000_000;
 const PAGE_SIZE = 2200;
 const clean = (text: string) => text.replace(/\r\n?/g, "\n").replace(/\u0000/g, "").replace(/[\t ]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -47,12 +48,20 @@ export function parseTxt(bytes: Uint8Array, filename: string, requested: string)
   catch { throw new Error("TXT 编码无法识别。请在导入时手动选择 UTF-8、GB18030 或 UTF-16。"); }
   if (!text || text.length > MAX_TEXT) throw new Error(text ? "小说正文超过 3000 万字符，请拆分后导入。" : "这个 TXT 没有可阅读的文字。");
   const title = path.basename(filename, path.extname(filename));
-  const chapterPattern = /^\s*(?:第[零〇一二三四五六七八九十百千万两\d０-９]+[章节回卷部集篇].{0,60}|(?:chapter|part)\s+[\divxlc]+.{0,60}|序章.{0,40}|楔子.{0,40}|尾声.{0,40}|后记.{0,40})\s*$/gim;
+  const chapterPattern = /^\s*(?:第[零〇一二三四五六七八九十百千万两\d０-９]+[章节回卷部集篇].{0,60}|卷[零〇一二三四五六七八九十百千万两\d０-９]+.{0,60}|(?:chapter|part)\s+[\divxlc]+.{0,60}|序章.{0,40}|楔子.{0,40}|尾声.{0,40}|后记.{0,40})\s*$/gim;
   const matches = [...text.matchAll(chapterPattern)];
-  const chunks: { title: string; text: string }[] = [];
+  const chunks: { title: string; text: string; volume?: string }[] = [];
   if (matches.length) {
     if ((matches[0].index ?? 0) > 0 && text.slice(0, matches[0].index).trim()) chunks.push({ title: "卷首", text: text.slice(0, matches[0].index) });
-    matches.forEach((match, i) => chunks.push({ title: match[0].trim(), text: text.slice(match.index! + match[0].length, matches[i + 1]?.index ?? text.length).trim() || match[0].trim() }));
+    let volume: string | undefined;
+    matches.forEach((match, i) => {
+      const heading = match[0].trim();
+      const body = text.slice(match.index! + match[0].length, matches[i + 1]?.index ?? text.length).trim();
+      // Two adjacent detected headings with no prose between them: the first
+      // heading is the volume label, and following chapters belong to it.
+      if (!body && i + 1 < matches.length) { volume = heading; return; }
+      chunks.push({ title: heading, text: body || heading, ...(volume ? { volume } : {}) });
+    });
   } else chunks.push({ title: "正文", text });
   return assemble(title, "", encoding.toUpperCase(), chunks);
 }
@@ -157,13 +166,16 @@ export function parseEpub(bytes: Uint8Array, filename: string): ParsedBook {
   return assemble(valueText(list(pkg.metadata?.title)[0]) || path.basename(filename, path.extname(filename)), valueText(list(pkg.metadata?.creator)[0]), "EPUB", chunks);
 }
 
-function assemble(title: string, author: string, encoding: string, chunks: { title: string; text: string }[]): ParsedBook {
+function assemble(title: string, author: string, encoding: string, chunks: { title: string; text: string; volume?: string }[]): ParsedBook {
   if (chunks.reduce((sum, chapter) => sum + chapter.text.length, 0) > MAX_TEXT) throw new Error("小说正文超过 3000 万字符，请拆分后导入。");
   const pages: Page[] = [];
   const chapters: ParsedBook["chapters"] = [];
   for (const chunk of chunks) {
     const section = paginate(chunk.title, chunk.text);
-    if (section.length) { chapters.push({ title: chunk.title, page: pages.length }); pages.push(...section); }
+    if (section.length) {
+      chapters.push({ title: chunk.title, page: pages.length, ...(chunk.volume ? { volume: chunk.volume } : {}) });
+      pages.push(...section);
+    }
   }
   return { title, author, encoding, pages, chapters };
 }

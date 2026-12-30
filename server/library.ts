@@ -117,7 +117,11 @@ async function readBook(id: string, number: number) {
 
 export async function page({ id, page: number }: { id: string; page: number }) {
   const { book, parsed } = await readBook(id, number);
-  return { book, page: number, ...parsed.pages[number], chapters: parsed.chapters };
+  const chapter = parsed.chapters.find(item => item.page === number);
+  const chapterStart = parsed.chapters[0]?.page === number
+    || parsed.chapters.some((item, index) => index > 0 && item.page === number && parsed.chapters[index - 1].page !== number);
+  return { book, page: number, ...parsed.pages[number], ...(chapter?.volume ? { volume: chapter.volume } : {}),
+    chapterStart, chapters: parsed.chapters };
 }
 
 export async function txt({ id, start }: { id: string; start: number }) {

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Animated, PixelRatio, Platform, Text, View, type TextStyle } from "react-native";
 import type { Position } from "../shared/library";
-import { MeasuredText } from "./lines";
+import { MeasuredText, PageColumns, readingWidth } from "./lines";
 import type { Colors } from "./ui";
 
 export type Direction = -1 | 1;
@@ -10,6 +10,7 @@ export type Neighbor = {
   line: number | "last";
   rows: number;
   anchor?: number;
+  indent?: number;
 };
 type Sheet = {
   direction: Direction;
@@ -208,9 +209,9 @@ export function usePageSlide(position: Position, neighbor: (direction: Direction
   return { x, sheet, move, finish, interrupt, resize, ready, settling };
 }
 
-export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, bottomPadding, onReady }: {
-  sheet: Sheet; style: TextStyle; lineHeight: number; colors: Colors; scrolling: boolean;
-  bottomPadding: number; onReady: (sheet: Sheet) => void;
+export function PagePreview({ sheet, style, lineHeight, indent = 0, colors: c, scrolling, columnRows, bottomPadding, onReady }: {
+  sheet: Sheet; style: TextStyle; lineHeight: number; indent?: number; colors: Colors; scrolling: boolean;
+  columnRows?: number; bottomPadding: number; onReady: (sheet: Sheet) => void;
 }) {
   const { direction, content } = sheet;
   const [lastStart, setLastStart] = useState<number>();
@@ -219,22 +220,31 @@ export function PagePreview({ sheet, style, lineHeight, colors: c, scrolling, bo
   useLayoutEffect(() => {
     if (laidOut && start !== undefined) onReady(sheet);
   }, [sheet, laidOut, start, onReady]);
-  const clipHeight = content.rows * lineHeight;
+  const clipHeight = Math.min(content.rows, columnRows ?? content.rows) * lineHeight;
+  const rightPage = columnRows && content.rows > columnRows && start !== undefined &&
+    <View style={{ height: (content.rows - columnRows) * lineHeight, overflow: "hidden" }}>
+      <MeasuredText text={content.text} anchor={content.anchor} lineHeight={lineHeight} indent={content.indent ?? indent} allowFontScaling={false}
+        style={{ ...style, position: "absolute", left: 0, right: 0, top: 0,
+          transform: [{ translateY: -(start + columnRows) * lineHeight }] }} />
+    </View>;
   return <Animated.View testID={direction === 1 ? "preview-next" : "preview-previous"}
     shouldRasterizeIOS renderToHardwareTextureAndroid
     pointerEvents="none" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
     style={{ position: "absolute", left: direction * sheet.width, width: sheet.width, top: 0, bottom: 0,
       transform: [{ translateX: sheet.x }], backgroundColor: c.surface0,
       paddingTop: scrolling ? 12 : 10, paddingBottom: bottomPadding, paddingHorizontal: 16 }}>
-    <View style={{ width: "100%", maxWidth: 820, alignSelf: "center", overflow: "hidden",
+    <View style={{ width: "100%", maxWidth: readingWidth(!!columnRows), alignSelf: "center", overflow: "hidden",
       ...(scrolling ? { flex: 1 } : { height: clipHeight }) }}>
-      {scrolling ? <Text style={style} onLayout={() => setLaidOut(true)}>{content.text}</Text> :
-        <MeasuredText text={content.text} anchor={content.anchor} lineHeight={lineHeight} allowFontScaling={false}
-          onLayout={() => setLaidOut(true)}
-          onLines={content.line === "last" ? lines =>
-            setLastStart(Math.floor((lines.starts.length - 1) / content.rows) * content.rows) : undefined}
-          style={{ ...style, position: "absolute", left: 0, right: 0, top: 0,
-            opacity: start === undefined ? 0 : 1, transform: [{ translateY: -(start ?? 0) * lineHeight }] }} />}
+      <PageColumns spread={!!columnRows} divider={c.border} right={rightPage}>
+        {scrolling ? <Text style={style}
+          onLayout={() => setLaidOut(true)}>{"\u3000\u3000".repeat(content.indent ?? indent) + content.text}</Text> :
+          <MeasuredText text={content.text} anchor={content.anchor} lineHeight={lineHeight} indent={content.indent ?? indent} allowFontScaling={false}
+            onLayout={() => setLaidOut(true)}
+            onLines={content.line === "last" ? lines =>
+              setLastStart(Math.floor((lines.starts.length - 1) / content.rows) * content.rows) : undefined}
+            style={{ ...style, position: "absolute", left: 0, right: 0, top: 0,
+              opacity: start === undefined ? 0 : 1, transform: [{ translateY: -(start ?? 0) * lineHeight }] }} />}
+      </PageColumns>
     </View>
   </Animated.View>;
 }

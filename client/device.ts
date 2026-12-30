@@ -38,7 +38,7 @@ function getFiles() {
 
 const files = getFiles();
 export const hasDeviceFiles = !!files;
-type Metadata = { book: Book; chapters: NonNullable<TxtChunk["chapters"]> };
+type Metadata = { book: Book; chapters: NonNullable<TxtChunk["chapters"]>; version?: 2 };
 const index = new Map<string, Metadata>();
 
 function root(fs: DeviceFiles, host: string) {
@@ -60,7 +60,7 @@ async function metadata(fs: DeviceFiles, uri: string): Promise<Metadata> {
   const data = JSON.parse(await new fs.FileSystemFile(uri + "/index.json").text());
   const book = bookSchema.parse(data.book);
   if (!uri.endsWith("/" + book.id) || !Array.isArray(data.chapters)) throw new Error("本机目录不完整，请重新缓存。");
-  const result = { book, chapters: data.chapters };
+  const result = { book, chapters: data.chapters, ...(data.version === 2 ? { version: 2 as const } : {}) };
   index.set(uri, result);
   return result;
 }

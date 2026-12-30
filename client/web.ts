@@ -1,5 +1,6 @@
 import { AppState, Platform } from "react-native";
 import type { ScreenDriver } from "./awake";
+import { FULLSCREEN_HOLD_MS, TAP_SLOP } from "./gestures";
 
 // Request browser chrome removal from the user gesture. The reader's modal
 // still fills the viewport when a phone browser denies or lacks this API.
@@ -27,7 +28,8 @@ export function enterBrowserFullscreen(onLeave: () => void) {
   };
 }
 
-export function bindReadingSurface(view: unknown, scrolling: boolean, fullscreen: boolean, toggle: () => void, suppressClick: () => boolean) {
+export function bindReadingSurface(view: unknown, scrolling: boolean, fullscreen: boolean, click: (point: MouseEvent) => void,
+  suppressClick: () => boolean, toggleFullscreen: () => void) {
   if (Platform.OS !== "web") return;
   const area = view as HTMLElement | null;
   if (!area?.addEventListener) return;
@@ -38,17 +40,54 @@ export function bindReadingSurface(view: unknown, scrolling: boolean, fullscreen
     if (event.cancelable && suppressClick()) event.preventDefault();
   };
   area.addEventListener("touchend", touchEnd, { passive: false });
-  // Paged mouse clicks are handled together with the delayed single press.
-  const doubleClick = (event: MouseEvent) => {
+  // ScrollView has no Pressable. Route its mouse clicks through the same tap timer.
+  const scrollClick = (event: MouseEvent) => {
     if ((event.target as Element).closest("button, [role=button]")) return;
-    event.preventDefault();
-    toggle();
+    if (event.detail === 1 && !window.getSelection()?.isCollapsed) return;
+    click(event);
   };
-  if (scrolling) area.addEventListener("dblclick", doubleClick);
+  if (scrolling) area.addEventListener("click", scrollClick);
+  let hold: ReturnType<typeof setTimeout> | undefined;
+  let start: PointerEvent | undefined;
+  const cancel = () => { clearTimeout(hold); start = undefined; };
+  const down = (event: PointerEvent) => {
+    cancel();
+    if (event.pointerType !== "mouse" || event.button !== 0) return;
+    if (scrolling && (event.target as Element).closest("button, [role=button]")) return;
+    start = event;
+    hold = setTimeout(toggleFullscreen, FULLSCREEN_HOLD_MS);
+  };
+  const move = (event: PointerEvent) => {
+    if (start && Math.hypot(event.pageX - start.pageX, event.pageY - start.pageY) > TAP_SLOP) cancel();
+  };
+  const menu = (event: MouseEvent) => {
+    if (event.button !== 2 || ("pointerType" in event && event.pointerType === "touch")) {
+      if (fullscreen) event.preventDefault();
+      return;
+    }
+    if (scrolling && (event.target as Element).closest("button, [role=button]")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    cancel();
+    toggleFullscreen();
+  };
+  area.addEventListener("pointerdown", down);
+  area.addEventListener("pointermove", move);
+  area.addEventListener("pointerup", cancel);
+  area.addEventListener("pointercancel", cancel);
+  area.addEventListener("pointerleave", cancel);
+  area.addEventListener("contextmenu", menu);
   return () => {
+    cancel();
+    area.removeEventListener("pointerdown", down);
+    area.removeEventListener("pointermove", move);
+    area.removeEventListener("pointerup", cancel);
+    area.removeEventListener("pointercancel", cancel);
+    area.removeEventListener("pointerleave", cancel);
+    area.removeEventListener("contextmenu", menu);
     area.style.touchAction = previous;
     area.removeEventListener("touchend", touchEnd);
-    area.removeEventListener("dblclick", doubleClick);
+    area.removeEventListener("click", scrollClick);
   };
 }
 

@@ -13,10 +13,15 @@ export const positionSchema = z.object({
   // UTF-16 index in the displayed text block. Older records only have offset.
   charOffset: z.number().int().nonnegative().optional(),
 });
+export const chapterSchema = z.object({
+  title: z.string(), page: z.number().int().nonnegative(), volume: z.string().optional(),
+});
+export type Chapter = z.infer<typeof chapterSchema>;
 export const preferencesSchema = z.object({
   fontSize: z.number().int().min(16).max(32).default(22),
   lineHeight: z.number().min(1.4).max(2.4).default(1.9),
   fullscreenBottomLines: z.number().int().min(0).max(MAX_FULLSCREEN_BOTTOM_LINES).default(0),
+  rememberedBottomLines: z.number().int().min(0).max(MAX_FULLSCREEN_BOTTOM_LINES).default(0),
   serif: z.boolean().default(true),
   theme: z.enum(["system", "light", "dark", "eye", "sand", "mist"]).default("system"),
   mode: z.enum(["scroll", "page"]).default("scroll"),
@@ -51,14 +56,15 @@ export const finishUpload = defineRpc({ name: "library.upload.finish", input: z.
 export const cancelUpload = defineRpc({ name: "library.upload.cancel", input: z.object({ id: uploadIdSchema }),
   output: z.object({ ok: z.boolean() }) });
 export const readPage = defineRpc({ name: "library.page", input: z.object({ id: bookId, page: z.number().int().min(0) }),
-  output: z.object({ book: bookSchema, title: z.string(), text: z.string(), page: z.number().int(), chapters: z.array(z.object({ title: z.string(), page: z.number().int() })) }) });
+  output: z.object({ book: bookSchema, title: z.string(), text: z.string(), page: z.number().int(),
+    volume: z.string().optional(), chapterStart: z.boolean(), chapters: z.array(chapterSchema) }) });
 export const CHUNK_PAGES = 32;
 export const downloadTxt = defineRpc({
   name: "library.txt",
   input: z.object({ id: bookId, start: z.number().int().nonnegative() }),
   output: z.object({
     pages: z.array(z.object({ title: z.string(), text: z.string() })).min(1).max(CHUNK_PAGES),
-    chapters: z.array(z.object({ title: z.string(), page: z.number().int() })).optional(),
+    chapters: z.array(chapterSchema).optional(),
   }),
 });
 export type TxtChunk = z.infer<typeof downloadTxt.output>;
