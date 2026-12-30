@@ -1996,8 +1996,15 @@ test("adjacent chapter headings form a volume tree and prefix both chapter title
   });
   await open();
   await click("目录");
+  await expect(button("折叠大章 第1章 大章上")).toBeVisible();
+  await expect(button("跳转章节 第2章 初见")).toBeVisible();
+  await click("折叠大章 第1章 大章上");
+  await expect(button("展开大章 第1章 大章上")).toBeVisible();
+  await expect(button("跳转章节 第2章 初见")).toHaveCount(0);
+  await click("展开大章 第1章 大章上");
+  await expect(button("跳转章节 第2章 初见")).toBeVisible();
   await page.getByLabel("搜索章节").fill("大章上");
-  await expect(page.getByRole("heading", { name: "第1章 大章上" })).toBeVisible();
+  await expect(button("折叠大章 第1章 大章上")).toBeVisible();
   await page.getByLabel("搜索章节").fill("");
   await click("跳转章节 第2章 初见");
   const body = page.getByRole("button", { name: /点击正文下一页|全书完/ });
